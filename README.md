@@ -1,0 +1,511 @@
+# mongodb-simple-shard-shim
+
+`shardshim` is a small sharding router for MongoDB and MongoDB-compatible
+databases such as Amazon DocumentDB. Client applications connect to it
+exactly as they would connect to `mongos`. It routes `find`, `insert`,
+`update` and `delete` operations to one of several **independent replica
+sets** ("clusters"), selecting the cluster by **hashing a single shard-key
+field**.
+
+```
+                         ┌───────────────┐   cluster 1 (replica set) ← also holds every unsharded collection
+ app ──(MongoDB driver)──►   shardshim   ├── cluster 2 (replica set)
+     mongodb://shim:27017│  "isdbgrid"   ├── cluster 3 (replica set)
+                         └───────────────┘   ...
+                     hash(shardKey) mod N picks the cluster
+```
+
+The design goal is **simple and predictable**. The topology is fixed. A
+sharded collection has exactly one shard-key field. Every operation is routed
+to one cluster or, for batched writes, split across clusters. Anything the
+shim cannot execute exactly is **rejected with a descriptive error** rather
+than approximated. Each error names the limitation and links to the issue
+that tracks it.
+
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [What is supported](#what-is-supported)
+- [How routing works](#how-routing-works)
+- [Behaviour in detail](#behaviour-in-detail)
+- [Using Amazon DocumentDB as the clusters](#using-amazon-documentdb-as-the-clusters)
+- [Security](#security)
+- [Testing](#testing)
+- [Performance](#performance)
+- [Project layout](#project-layout)
+- [Roadmap](#roadmap)
+
+## Quick start
+
+Requirements: Go 1.25+.
+
+```sh
+make build                                    # builds bin/shardshim and bin/shimbench
+cp shardshim.template.json shardshim.json     # then edit clusterEndpoints / sharded-collections
+export MONGO_3S_USERNAME=myuser MONGO_3S_PASSWORD='my password'
+./bin/shardshim -config shardshim.json
+```
+
+Then point any MongoDB driver at the shim, **without credentials**:
+
+```sh
+mongosh "mongodb://127.0.0.1:27017/"
+```
+
+```go
+client, _ := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:27017/"))
+users := client.Database("app").Collection("users")       // sharded on userId
+users.InsertOne(ctx, bson.D{{"userId", 42}, {"name", "Ada"}})
+users.FindOne(ctx, bson.D{{"userId", 42}})
+```
+
+`shardshim -version` prints the version. SIGINT/SIGTERM trigger a graceful
+shutdown: the shim stops accepting connections, closes idle connections, and
+lets in-flight requests finish for up to `shutdownTimeout`.
+
+## Configuration
+
+The configuration is a JSON file (`-config`, default `shardshim.json`). See
+[`shardshim.template.json`](shardshim.template.json) for an example.
+
+```json
+{
+  "clusterEndpoints": [
+    "mongodb://cluster-1.example.com:27017/?replicaSet=rs0&retryWrites=false",
+    "mongodb://cluster-2.example.com:27017/?replicaSet=rs0&retryWrites=false"
+  ],
+  "sharded-collections": [
+    { "collectionNamespace": "app.users", "shardKey": "userId" },
+    { "collectionNamespace": "app.events", "shardKey": "_id" }
+  ]
+}
+```
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `clusterEndpoints` | yes | | Ordered list of cluster connection strings (`mongodb://` or `mongodb+srv://`), **without username or password**. Clusters are named `cluster1`…`clusterN` in logs and errors. **The order and the count must never change** (see [Topology guard](#topology-guard)). The first entry is cluster 1 and also holds every unsharded collection. |
+| `sharded-collections` | no | `[]` | List of `{ "collectionNamespace": "<db>.<collection>", "shardKey": "<field>" }`. `shardKey` is a single top-level field name (no dots, not starting with `$`). Namespaces that are not listed are unsharded and live on cluster 1. |
+| `listen` | no | `127.0.0.1:27017` | Address clients connect to. |
+| `maxConnections` | no | `10000` | Maximum concurrent client connections. Further connections are closed immediately. |
+| `backendTimeout` | no | `"60s"` | Upper bound for the backend work of a single client command, across all clusters. |
+| `connectTimeout` | no | `"30s"` | Upper bound for connecting to all clusters (and verifying the topology) at startup. |
+| `shutdownTimeout` | no | `"30s"` | How long in-flight requests may run after a shutdown signal. |
+| `verifyTopology` | no | `true` | Check and create the per-cluster topology markers at startup. |
+| `logLevel` | no | `"info"` | `debug`, `info`, `warn` or `error`. `debug` logs every command. |
+| `logFormat` | no | `"text"` | `text` or `json`. |
+
+**Credentials.** The shim authenticates to every cluster with the username
+and password in the environment variables **`MONGO_3S_USERNAME`** and
+**`MONGO_3S_PASSWORD`**. They never appear in the file, and a connection
+string that contains credentials is a configuration error. Set both
+variables, or neither if the clusters don't require authentication. Other
+authentication options (`authSource`, `authMechanism`) can go in the
+connection strings.
+
+The configuration is strictly validated: unknown fields, malformed
+namespaces, duplicate entries and similar mistakes are reported all at once
+at startup.
+
+## What is supported
+
+| Operation | Sharded collection | Unsharded collection (cluster 1) |
+|---|---|---|
+| `insert` (one or many) | ✅ Every document must contain the shard key. Batches are split by cluster. Ordered batches must target a single cluster ([#6](../../issues/6)). | ✅ |
+| `find` | ✅ The filter must be **exactly** `{key: v}` or `{key: {$eq: v}}`. projection, sort, skip, limit, hint and batchSize are all fine. The result must fit in the first batch ([#2](../../issues/2)). | ✅ Any filter. The result must fit in the first batch. |
+| `update` / upsert / replace | ✅ `q` must be exactly the shard-key equality. The shard key must not change. Ordered batches must target a single cluster ([#7](../../issues/7)). | ✅ |
+| `delete` | ✅ `q` must be exactly the shard-key equality. Ordered batches must target a single cluster ([#7](../../issues/7)). | ✅ |
+| `hello` / `isMaster`, `ping`, `buildInfo`, `whatsmyuri`, `endSessions` | answered by the shim | |
+| `aggregate` (and so `countDocuments`) | ❌ [#3](../../issues/3), [#5](../../issues/5) | ❌ |
+| Shard-key equality plus other predicates | ❌ [#4](../../issues/4) | n/a |
+| `getMore`, `killCursors` | ❌ [#2](../../issues/2) | ❌ |
+| `createIndexes`, `dropIndexes` | ❌ [#8](../../issues/8). Create indexes directly on the clusters. | ❌ |
+| Transactions, sessions, retryable writes | ❌ A transaction spanning clusters would need two-phase commit. | ❌ |
+| Client authentication | ❌ [#1](../../issues/1) | ❌ |
+| Anything else (`count`, `distinct`, `findAndModify`, `drop`, `listCollections`, …) | ❌ `CommandNotFound` | ❌ |
+| Resharding / changing the topology | ❌ Not supported, by design. | |
+
+## How routing works
+
+For a sharded collection, the shard-key value is converted to a canonical
+byte string. The canonical form is chosen so that values the server treats as
+equal in an equality match produce identical bytes:
+
+| BSON type | Canonical bytes |
+|---|---|
+| int32, int64, double with an integral value (including `-0.0`) | `'N'` + the value as a big-endian int64. So `5`, `NumberLong(5)` and `5.0` all route identically, because they match each other. |
+| other doubles | `'D'` + IEEE-754 bits. Every NaN uses one bit pattern. |
+| string | `'S'` + the UTF-8 bytes |
+| objectId | `'O'` + its 12 bytes |
+| bool | `'B'` + `0x00`/`0x01` |
+| date | `'T'` + big-endian int64 milliseconds |
+| timestamp | `'Z'` + big-endian uint32 t, then uint32 i |
+| binData | `'X'` + subtype + bytes |
+
+The cluster is
+
+```
+index = SplitMix64Finalizer(FNV-1a-64(canonical)) mod len(clusterEndpoints)
+```
+
+where the finalizer is `x ^= x>>30; x *= 0xbf58476d1ce4e5b9; x ^= x>>27; x *= 0x94d049bb133111eb; x ^= x>>31`.
+The algorithm is pinned by tests (`internal/shardkey/pins_test.go`), which
+were cross-checked against an independent implementation, so external tools
+can compute where a document lives.
+
+The following types are **rejected** as shard-key values, both on insert and
+in filters, because their equality semantics are not a simple byte
+comparison: `null` (it also matches missing fields), arrays (they match any
+element), embedded documents, regular expressions (pattern matches),
+decimal128, minKey/maxKey, symbol, JavaScript and undefined.
+
+Collation is rejected on sharded collections: a case-insensitive collation
+could make `{userId: "ABC"}` match `"abc"`, which lives on another cluster.
+For the same reason, **don't create sharded collections with a default
+collation** directly on the clusters. The shim can't see a collection's
+default collation, and assumes binary string comparison.
+
+## Behaviour in detail
+
+### Handshake
+
+`hello` / `isMaster` are answered the way mongos answers them (`msg:
+"isdbgrid"`, `maxBsonObjectSize` 16 MiB, `maxMessageSizeBytes` 48 MB,
+`maxWriteBatchSize` 100,000, `maxWireVersion` 21). Drivers therefore treat the
+shim as a router and don't try to discover replica set members. The legacy
+`OP_QUERY` handshake that drivers send first is supported. All other traffic
+uses `OP_MSG`, including document sequences, `moreToCome` (unacknowledged
+writes) and CRC-32C checksums. Wire compression is not advertised, so
+drivers don't use it. Don't enable `compressors` or `loadBalanced` in the
+client connection string.
+
+Every document received from a client is fully validated, recursively,
+before it is interpreted. Malformed messages get a `FailedToParse` reply, or
+no reply if they set `moreToCome`, and protocol violations close only the
+offending connection.
+
+### Sessions, transactions and retryable writes
+
+The shim deliberately **does not advertise `logicalSessionTimeoutMinutes`**.
+As a result, compliant drivers attach no sessions, and so no retryable writes
+and no transactions. With the Go driver, for example, `WithTransaction` fails
+with "current topology does not support sessions". Commands that
+nevertheless carry `lsid`, `txnNumber`, `startTransaction` or `autocommit`,
+and the `commitTransaction`/`abortTransaction` commands, are rejected before
+anything reaches a cluster. The shim never retries a write by itself: the
+driver's `RunCommand` sends each command at most once.
+
+### Writes
+
+- **Splitting.** The documents (or update/delete statements) of a batch are
+  grouped by target cluster, keeping their relative order, and the groups are
+  sent to the clusters **in parallel**.
+- **Ordered vs unordered.** `ordered: true` (the driver default) is accepted
+  when the whole batch targets **one cluster**, and is forwarded as ordered.
+  An ordered batch that spans clusters is rejected without writing anything,
+  because ordered semantics across clusters would need sequential execution
+  ([#6](../../issues/6), [#7](../../issues/7)). Use `ordered: false`
+  (`SetOrdered(false)` / `ordered=False`) for multi-cluster batches.
+- **Combined replies.** Replies from several clusters are merged into one
+  reply. `n`, `nModified` and `upserted` are summed or concatenated, and every
+  `writeErrors[].index` and `upserted[].index` is remapped to the position in
+  the client's original batch. If a cluster fails as a whole (an `{ok: 0}`
+  reply or a network error), mongos-style write errors are reported: one per
+  affected operation for unordered batches, or for the first operation of
+  the failed chunk for ordered ones. Each carries the cluster's error code
+  and an `errmsg` prefixed with the cluster name. Several write-concern errors
+  are combined into a single `writeConcernError`.
+- **Size limits.** The commands sent to a cluster are split into chunks of at
+  most 16 MiB, so clients can send the full 48 MB message size. Ordered
+  single-cluster batches are sent chunk by chunk and stop at the first error.
+- **Pre-flight validation.** Every operation is validated before anything is
+  sent. If any document lacks the shard key, or any statement filters on
+  something other than the shard key, the whole command is rejected and
+  nothing is written.
+- **Shard key required.** Documents inserted into a sharded collection must
+  contain the shard key. If the shard key is `_id` and a document has none, the
+  shim generates an ObjectId (as mongod would) before routing it.
+- **Shard key immutable.** Updates that could change the shard key are
+  rejected with `ImmutableField` (66). That covers any operator touching the
+  field (`$set` to a different value, `$unset`, `$inc`, `$rename` to or from
+  it, `$push`, …), replacement documents with a different value or without
+  the field, and pipeline-style updates, which can't be verified. `$set` or
+  `$setOnInsert` to the *same* value is allowed. Replacements may omit `_id`
+  when `_id` is the shard key, because replacements preserve `_id`.
+- **Upserts** work. The server builds the new document from the shard-key
+  equality in `q`, so it lands on the right cluster.
+- Write concern, `bypassDocumentValidation`, `comment`, `let`, `hint`,
+  `arrayFilters` and similar options are forwarded unchanged.
+
+### Reads
+
+`find` is forwarded to a single cluster with its `$readPreference` (mode,
+tag sets, maxStalenessSeconds), `readConcern`, `maxTimeMS` and options.
+Cursors are not supported in v1 ([#2](../../issues/2)). The first batch holds
+101 documents by default and at most 16 MiB. If it is exactly full, the shim
+checks with a one-document `getMore` whether anything follows, and accepts
+the result when nothing does. If more results exist, the shim **kills the
+cursor on that cluster** and returns a descriptive `NotImplemented` error.
+Set `batchSize` (and `limit`) to at least the expected result size.
+`findOne` always works.
+
+### Timeouts
+
+`maxTimeMS` from the client, including the one drivers derive from context
+deadlines, is forwarded once and enforced by the cluster. When a write batch
+is split into several chunks for one cluster, each chunk gets the full
+`maxTimeMS`. `backendTimeout` is the shim's own safety net. When it expires,
+the client gets `NetworkTimeout` (89).
+
+### Cluster failover
+
+Errors such as `NotWritablePrimary`, `PrimarySteppedDown` or
+`ShutdownInProgress` describe a state change of one cluster's replica set.
+Drivers that saw them from the shim would mark the *shim* as unavailable, and
+for shutdown errors would clear their whole connection pool, disrupting
+traffic to every cluster. The shim therefore reports these errors as
+`HostUnreachable` (6), or as `WriteConcernFailed` (64) inside
+`writeConcernError`. The original code and message are kept in `errmsg`.
+Each cluster's own driver connection follows the failover automatically.
+
+### Errors
+
+Errors produced by the shim use real MongoDB codes, so drivers surface them
+like server errors. Errors from clusters are relayed unchanged, with the
+cluster name prepended where several clusters are involved.
+
+| Code | Name | When |
+|---|---|---|
+| 59 | CommandNotFound | Command not implemented by the shim |
+| 115 | CommandNotSupported | aggregate, index commands, cursors, transactions, authentication |
+| 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates |
+| 61 | ShardKeyNotFound | A filter without shard-key equality, or a document without the shard key |
+| 66 | ImmutableField | An update would change or remove the shard key |
+| 2 | BadValue | Unsupported shard-key value type |
+| 72 | InvalidOptions | `lsid` / `txnNumber`, empty or oversized batches |
+| 73 | InvalidNamespace | Access to the reserved `shardshim_meta` database, or a database name that differs only in case from one holding sharded collections |
+| 6 / 89 | HostUnreachable / NetworkTimeout | A cluster is unreachable or failing over, or `backendTimeout` expired |
+| 9, 14 | FailedToParse, TypeMismatch | Malformed commands or messages |
+
+### Topology guard
+
+Placement is `hash mod N`, so reordering, adding or removing clusters would
+silently send queries for existing documents to the wrong cluster.
+Resharding is not supported. To protect against configuration mistakes, the
+shim stores a marker document in `shardshim_meta.topology` on each cluster.
+The marker records the cluster's position, the cluster count, and the sharded
+collections with their shard keys. On every start, the shim **refuses to run**
+in any of these cases:
+
+- a cluster is not at its recorded position, or the number of clusters
+  changed;
+- a recorded sharded collection was removed from `sharded-collections` (its
+  documents are spread over all clusters), or its `shardKey` changed;
+- a collection newly added to `sharded-collections` already holds documents
+  on any cluster, because those documents weren't placed by the shard key.
+  Adding new, empty collections is fine.
+
+The `shardshim_meta` database can't be accessed through the shim. Only set
+`verifyTopology: false` when you deliberately reuse clusters with a
+different topology, for example in benchmarks.
+
+### Indexes
+
+Index commands aren't supported in v1 ([#8](../../issues/8)). Create indexes
+**directly on every cluster** for sharded collections, or on cluster 1 for
+unsharded ones. In particular, create an index on the shard key of each
+sharded collection, because every query uses it. Unique indexes are only
+enforced *per cluster*. `_id` is therefore unique across clusters only when
+`_id` is the shard key, and the same is true of any other unique index that
+doesn't have the shard key as its prefix.
+
+## Using Amazon DocumentDB as the clusters
+
+Each DocumentDB cluster is one shard. Use the **cluster endpoint** with
+`replicaSet=rs0` and **`retryWrites=false`**, because DocumentDB doesn't
+support retryable writes:
+
+```
+mongodb://my-cluster.cluster-xxxx.us-east-1.docdb.amazonaws.com:27017/?replicaSet=rs0&readPreference=primary&retryWrites=false
+```
+
+If TLS is enabled on the cluster (the default), add
+`&tls=true&tlsCAFile=/path/to/global-bundle.pem`. The full test suite in
+`test/e2e` passes against DocumentDB 8.0 (see [Testing](#testing)).
+
+## Security
+
+- **Client connections are unauthenticated in v1** ([#1](../../issues/1)).
+  The shim reaches every cluster with the configured credentials, so anyone
+  who can connect to the shim's port can read and write the clusters. Bind
+  `listen` to a private address and restrict access with security groups or
+  firewall rules. Client `saslStart`/`authenticate` commands are rejected, so
+  connect without credentials.
+- The client listener has no TLS in v1. The connections to the clusters can
+  use TLS through the connection-string options.
+- Credentials are read from the environment, never from the config file.
+
+## Testing
+
+```sh
+make mongod     # downloads MongoDB 8.0 server binaries to ~/.local/mongodb (checksum verified)
+make cover      # all tests, module-wide coverage, fails below 100%
+make test-race  # all tests with the race detector
+make bench      # Go micro-benchmarks for hashing and routing
+```
+
+The suite has **100% statement coverage** of every package, measured with
+`-coverpkg=./...` and enforced in CI.
+
+- **Unit tests** cover each package. Strict recursive BSON validation
+  (including a fuzz test that every accepted document can be read without
+  panicking), wire framing, malformed messages, hash
+  pinning and distribution, canonicalization, filter and update validation,
+  config validation, and the router run against a scriptable fake backend.
+  The fake backend covers merge and remap logic, chunking, partial failures
+  and timeouts.
+- **Integration tests** (`internal/backend`, `cmd/...`) start real
+  single-node `mongod` replica sets on random ports.
+- **End-to-end tests** (`test/e2e`) put the official Go driver in front of an
+  in-process shim with 3 real clusters. They verify, by reading each cluster
+  directly, where every document lands. They cover all key types, numeric
+  equivalence, multi-cluster `InsertMany`/`BulkWrite` with remapped error and
+  upsert indexes, shard-key immutability, rejections, cursor limits, batches
+  over 16 MiB, unacknowledged writes, the legacy handshake, concurrency, and
+  context deadlines.
+
+To run the same suites against existing clusters, for example DocumentDB,
+instead of local mongods:
+
+```sh
+export SHARDSHIM_TEST_SHARD_URIS="mongodb://c1:27017/?replicaSet=rs0&retryWrites=false,mongodb://c2:...,mongodb://c3:..."
+export MONGO_3S_USERNAME=... MONGO_3S_PASSWORD=...
+go test ./test/e2e ./internal/backend
+```
+
+Tests that need server features DocumentDB lacks, or that rewrite topology
+markers, skip themselves on external clusters.
+
+## Performance
+
+How do insert and find throughput scale as clusters are added behind the
+shim? The study was measured on 2026-12-16 with
+[`scripts/scaling.sh`](scripts/scaling.sh) and
+[`cmd/shimbench`](cmd/shimbench). Raw results are in
+[`bench-results/`](bench-results/).
+
+**Setup**
+
+- **Clusters:** 5 Amazon DocumentDB 8.0 clusters, each a single
+  **db.r8g.large** instance (2 vCPU, 16 GiB) with I/O-Optimized storage, all
+  in us-east-1c.
+- **Client and shim:** `shimbench` and `shardshim` ran on one r9g.4xlarge EC2
+  instance (16 vCPU) in the same AZ.
+- **For each N = 1…5:** the shim was started in front of the first N
+  clusters, with `shimbench.users` sharded on `userId`.
+- **Insert phase:** 60 s of unordered `InsertMany`, 128 concurrent workers,
+  documents of about 1 KB, unique sequential keys. A `{userId: 1}` index
+  was created first on every cluster.
+- **Find phase:** 60 s of `FindOne({userId: k})`, 128 workers, `k` uniformly
+  random over the keys just inserted.
+- **Baseline:** the same workloads run **directly against cluster 1**,
+  without the shim.
+- Scaling factors are relative to "shardshim, 1 cluster". Every run had zero
+  errors.
+
+**Client batches of 100 documents**
+
+| Setup | Insert docs/s | Insert scaling | Insert p50 / p99 ms | Find ops/s | Find scaling | Find p50 / p99 ms | Errors |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| direct, 1 cluster | 34,701 | 0.99x | 356.5 / 754.3 | 12,254 | 0.97x | 7.39 / 57.28 | 0 |
+| shardshim, 1 cluster(s) | 35,017 | 1.00x | 349.9 / 707.9 | 12,623 | 1.00x | 7.66 / 38.88 | 0 |
+| shardshim, 2 cluster(s) | 62,715 | 1.79x | 190.5 / 443.3 | 23,392 | 1.85x | 2.18 / 32.71 | 0 |
+| shardshim, 3 cluster(s) | 84,468 | 2.41x | 140.8 / 319.6 | 31,598 | 2.50x | 0.86 / 30.98 | 0 |
+| shardshim, 4 cluster(s) | 104,630 | 2.99x | 115.6 / 237.5 | 36,713 | 2.91x | 0.73 / 31.52 | 0 |
+| shardshim, 5 cluster(s) | 110,133 | 3.15x | 108.8 / 235.2 | 43,054 | 3.41x | 0.69 / 29.59 | 0 |
+
+**Client batches of 500 documents**
+
+| Setup | Insert docs/s | Insert scaling | Insert p50 / p99 ms | Find ops/s | Find scaling | Find p50 / p99 ms | Errors |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| direct, 1 cluster | 37,627 | 1.00x | 1673.9 / 2997.6 | 12,549 | 1.02x | 7.38 / 50.06 | 0 |
+| shardshim, 1 cluster(s) | 37,783 | 1.00x | 1672.5 / 2714.8 | 12,250 | 1.00x | 7.63 / 42.21 | 0 |
+| shardshim, 2 cluster(s) | 73,070 | 1.93x | 851.3 / 1558.7 | 22,966 | 1.87x | 2.19 / 31.52 | 0 |
+| shardshim, 3 cluster(s) | 102,857 | 2.72x | 605.3 / 1081.9 | 28,765 | 2.35x | 0.80 / 36.36 | 0 |
+| shardshim, 4 cluster(s) | 133,228 | 3.53x | 468.6 / 842.5 | 34,032 | 2.78x | 0.74 / 33.80 | 0 |
+| shardshim, 5 cluster(s) | 160,763 | 4.25x | 386.8 / 724.0 | 40,629 | 3.32x | 0.71 / 30.56 | 0 |
+
+**Findings**
+
+- **The shim adds no measurable overhead.** With one cluster, the shim is
+  within noise of connecting directly, for both inserts and finds. The shim
+  used about 1.2 cores at 41k finds/s, and the load-generating host stayed
+  more than 75% idle in every run.
+- **Inserts scale nearly linearly when the per-cluster batch stays large:
+  4.25x with 5 clusters at a client batch of 500, versus 3.15x at a batch of
+  100.** Hashing spreads each client batch across all N clusters. At N=5, a
+  batch of 100 therefore becomes five commands of about 20 documents each,
+  and per-command overhead on the clusters starts to dominate. Each client
+  batch also completes only when its slowest cluster does. Applications that
+  insert in bulk should send bigger unordered batches as they add clusters.
+- **Point finds scale to about 3.3–3.4x with 5 clusters.** Median latency
+  drops from about 7.5 ms (one saturated cluster) to about 0.7 ms as the load
+  spreads out. The limit is on the cluster side, not in the client or the
+  shim:
+  - Raising the client concurrency from 128 to 512 workers at N=5 added only
+    9% throughput (41.0k → 44.7k finds/s), while latency rose.
+  - CloudWatch showed the clusters at roughly 70–98% CPU during the find
+    phase.
+  - Per-cluster find throughput at N=5 (about 8–9k/s) is lower than the
+    single cluster's 12.5k/s, with per-cluster datasets of similar size
+    (about 1.9M versus 2.3M documents). These measurements don't explain the
+    gap.
+
+To reproduce:
+
+```sh
+export MONGO_3S_USERNAME=... MONGO_3S_PASSWORD=...
+export SHARDSHIM_BENCH_ENDPOINTS="mongodb://c1:27017/?replicaSet=rs0&retryWrites=false,mongodb://c2:...,..."
+BATCH=500 scripts/scaling.sh bench-results/my-run
+```
+
+`make bench` runs the Go micro-benchmarks, which need no database. On the
+r9g.4xlarge they measure:
+
+- canonicalizing and hashing a key: about 48 ns;
+- validating a shard-key filter: about 70 ns;
+- routing a find: about 2.8 µs;
+- splitting and merging a 100-document insert across 3 shards: about 38 µs.
+
+All of these are small next to network round-trips.
+
+## Project layout
+
+```
+cmd/shardshim        the router binary
+cmd/shimbench        load generator used for the performance tests
+internal/wire        OP_MSG / OP_QUERY / OP_REPLY framing
+internal/shardkey    canonicalization, hashing, filter/update rules
+internal/router      command dispatch, handshake, write splitting & reply merging
+internal/backend     cluster connections (official Go driver), topology markers
+internal/server      TCP server, connection loop, graceful shutdown
+internal/config      JSON configuration
+internal/testutil    starts throw-away mongod replica sets for tests
+test/e2e             end-to-end tests with a real driver
+scripts/             scaling benchmark, coverage gate, mongod installer
+```
+
+## Roadmap
+
+These are tracked as GitHub issues:
+
+- [#1](../../issues/1) Authentication for client connections
+- [#2](../../issues/2) Cursor support (`getMore` / `killCursors`) via shim-side cursor ids
+- [#3](../../issues/3) Aggregations whose first stage is `$match` with shard-key equality
+- [#4](../../issues/4) `find` with shard-key equality plus additional `$and` predicates
+- [#5](../../issues/5) Aggregations with shard-key equality plus additional `$and` predicates
+- [#6](../../issues/6) Ordered batch inserts spanning clusters
+- [#7](../../issues/7) Ordered batch updates, upserts and deletes spanning clusters
+- [#8](../../issues/8) Creating and dropping indexes through the shim
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

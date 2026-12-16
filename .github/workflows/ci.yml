@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install mongod for the integration tests
+        run: make mongod
+      - name: Lint
+        run: make lint
+      - name: Tests with 100% coverage gate
+        run: make cover
+      - name: Race detector
+        run: make test-race
+      - name: Micro-benchmarks (smoke)
+        run: go test -run '^$' -bench . -benchtime 100x ./internal/...
+      - name: Build
+        run: make build
