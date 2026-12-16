@@ -1,0 +1,38 @@
+# Build output
+/bin/
+/dist/
+*.test
+
+# Go tooling: coverage, profiles, local workspaces
+/coverage.out
+/coverage.html
+*.prof
+*.pprof
+go.work
+go.work.sum
+
+# Local shim configuration (copy shardshim.template.json to create it)
+/shardshim.json
+*.local.json
+
+# Secrets: credentials belong in the environment (MONGO_3S_USERNAME /
+# MONGO_3S_PASSWORD), never in the repository.
+.env
+.env.*
+*.env
+*.pem
+*.key
+
+# Benchmark runs: keep results and summaries, but not the generated shim
+# configs (they contain cluster endpoints) or logs.
+bench-results/**/shardshim-*.json
+bench-results/**/*.log
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
