@@ -47,7 +47,9 @@ for n in $(seq 1 "${#ENDPOINTS[@]}"); do
 import json, sys
 n, port, path, eps = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4:]
 json.dump({
-    "clusterEndpoints": eps[:n],
+    "clusterEndpoints": [{"shardName": f"shard{i + 1}", "shardUri": uri} for i, uri in enumerate(eps[:n])],
+    "minConnections": 0,
+    "maxConnections": 100,
     "sharded-collections": [{"collectionNamespace": "shimbench.users", "shardKey": "userId"}],
     "listen": f"127.0.0.1:{port}",
     "verifyTopology": False,  # the same clusters are reused with different shard counts

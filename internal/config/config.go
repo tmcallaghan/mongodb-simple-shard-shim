@@ -4,9 +4,11 @@
 //
 //	{
 //	  "clusterEndpoints": [
-//	    "mongodb://shard1.example.com:27017/?replicaSet=rs0&retryWrites=false",
-//	    "mongodb://shard2.example.com:27017/?replicaSet=rs0&retryWrites=false"
+//	    {"shardName": "shard-a", "shardUri": "mongodb://shard1.example.com:27017/?replicaSet=rs0&retryWrites=false"},
+//	    {"shardName": "shard-b", "shardUri": "mongodb://shard2.example.com:27017/?replicaSet=rs0&retryWrites=false"}
 //	  ],
+//	  "minConnections": 0,
+//	  "maxConnections": 100,
 //	  "sharded-collections": [
 //	    {"collectionNamespace": "app.users", "shardKey": "userId"}
 //	  ]
@@ -14,7 +16,9 @@
 //
 // Cluster endpoints must not contain credentials. The username and password
 // used for every cluster are read from $MONGO_3S_USERNAME and
-// $MONGO_3S_PASSWORD.
+// $MONGO_3S_PASSWORD. The connection pool size of every cluster comes from
+// minConnections and maxConnections; minPoolSize and maxPoolSize options in
+// a shardUri are overridden, with a warning.
 package config
 
 import (
@@ -24,7 +28,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -37,13 +44,13 @@ const (
 
 // Defaults applied to omitted settings.
 const (
-	DefaultListen          = "127.0.0.1:27017"
-	DefaultMaxConnections  = 10000
-	DefaultBackendTimeout  = 60 * time.Second
-	DefaultShutdownTimeout = 30 * time.Second
-	DefaultConnectTimeout  = 30 * time.Second
-	DefaultLogLevel        = "info"
-	DefaultLogFormat       = "text"
+	DefaultListen               = "127.0.0.1:27017"
+	DefaultMaxClientConnections = 10000
+	DefaultBackendTimeout       = 60 * time.Second
+	DefaultShutdownTimeout      = 30 * time.Second
+	DefaultConnectTimeout       = 30 * time.Second
+	DefaultLogLevel             = "info"
+	DefaultLogFormat            = "text"
 )
 
 // Duration is a time.Duration written in JSON as a Go duration string such
@@ -66,18 +73,21 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 
 // Config is the shim configuration.
 type Config struct {
-	// ClusterEndpoints lists the shard clusters (replica sets) as MongoDB
-	// connection strings without credentials. Order matters and must never
-	// change: the first entry is "cluster 1", which also holds every
-	// unsharded collection.
-	ClusterEndpoints []string `json:"clusterEndpoints"`
+	// ClusterEndpoints lists the shard clusters (replica sets). Order
+	// matters and must never change: the first entry is "cluster 1", which
+	// also holds every unsharded collection.
+	ClusterEndpoints []ClusterEndpoint `json:"clusterEndpoints"`
+	// MinConnections and MaxConnections size the connection pool to each
+	// cluster. Both are required.
+	MinConnections *int `json:"minConnections"`
+	MaxConnections *int `json:"maxConnections"`
 	// ShardedCollections lists the sharded namespaces and their shard keys.
 	ShardedCollections []ShardedCollection `json:"sharded-collections"`
 
 	// Listen is the TCP address client applications connect to.
 	Listen string `json:"listen"`
-	// MaxConnections caps concurrent client connections.
-	MaxConnections int `json:"maxConnections"`
+	// MaxClientConnections caps concurrent client connections.
+	MaxClientConnections int `json:"maxClientConnections"`
 	// BackendTimeout bounds the backend work for a single client command.
 	BackendTimeout Duration `json:"backendTimeout"`
 	// ConnectTimeout bounds connecting to every cluster at startup.
@@ -97,6 +107,18 @@ type Config struct {
 	// $MONGO_3S_PASSWORD, never from the file.
 	Username string `json:"-"`
 	Password string `json:"-"`
+
+	// Warnings lists non-fatal configuration problems found by Parse, to be
+	// logged at startup.
+	Warnings []string `json:"-"`
+}
+
+// ClusterEndpoint is one shard cluster.
+type ClusterEndpoint struct {
+	// ShardName identifies the cluster in logs and errors.
+	ShardName string `json:"shardName"`
+	// ShardURI is a MongoDB connection string without credentials.
+	ShardURI string `json:"shardUri"`
 }
 
 // ShardedCollection is a namespace sharded on a single hashed field.
@@ -111,6 +133,10 @@ type Shard struct {
 	URI      string
 	Username string
 	Password string
+	// MinPoolSize and MaxPoolSize size the connection pool. They override
+	// any pool size options in URI.
+	MinPoolSize int
+	MaxPoolSize int
 }
 
 // Load reads and validates the config file at path, taking credentials from
@@ -153,6 +179,7 @@ func Parse(r io.Reader, lookupEnv func(string) (string, bool)) (*Config, error) 
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
+	c.Warnings = c.poolWarnings()
 	return &c, nil
 }
 
@@ -160,8 +187,8 @@ func (c *Config) applyDefaults() {
 	if c.Listen == "" {
 		c.Listen = DefaultListen
 	}
-	if c.MaxConnections == 0 {
-		c.MaxConnections = DefaultMaxConnections
+	if c.MaxClientConnections == 0 {
+		c.MaxClientConnections = DefaultMaxClientConnections
 	}
 	if c.BackendTimeout == 0 {
 		c.BackendTimeout = Duration(DefaultBackendTimeout)
@@ -201,8 +228,22 @@ func uriAuthority(uri string) (string, bool) {
 func (c *Config) validate() error {
 	var errs []error
 	add := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
-	if c.MaxConnections < 0 {
-		add("maxConnections must be positive")
+	if c.MaxClientConnections < 0 {
+		add("maxClientConnections must be positive")
+	}
+	switch {
+	case c.MinConnections == nil:
+		add("minConnections is required")
+	case *c.MinConnections < 0:
+		add("minConnections must not be negative")
+	}
+	switch {
+	case c.MaxConnections == nil:
+		add("maxConnections is required")
+	case *c.MaxConnections < 1:
+		add("maxConnections must be at least 1")
+	case c.MinConnections != nil && *c.MinConnections > *c.MaxConnections:
+		add("minConnections (%d) must not be greater than maxConnections (%d)", *c.MinConnections, *c.MaxConnections)
 	}
 	for _, d := range []struct {
 		name string
@@ -221,19 +262,29 @@ func (c *Config) validate() error {
 	if len(c.ClusterEndpoints) == 0 {
 		add("clusterEndpoints must list at least one cluster")
 	}
-	seen := map[string]bool{}
-	for i, uri := range c.ClusterEndpoints {
+	seenURI, seenName := map[string]bool{}, map[string]bool{}
+	for i, ep := range c.ClusterEndpoints {
+		switch {
+		case strings.TrimSpace(ep.ShardName) == "":
+			add("clusterEndpoints[%d]: shardName is required", i)
+		case seenName[ep.ShardName]:
+			add("clusterEndpoints[%d]: duplicate shardName %q", i, ep.ShardName)
+		}
+		seenName[ep.ShardName] = true
+		uri := ep.ShardURI
 		authority, ok := uriAuthority(uri)
 		switch {
+		case uri == "":
+			add("clusterEndpoints[%d]: shardUri is required", i)
 		case !ok:
-			add("clusterEndpoints[%d]: %q is not a mongodb:// or mongodb+srv:// connection string", i, uri)
+			add("clusterEndpoints[%d]: shardUri %q is not a mongodb:// or mongodb+srv:// connection string", i, uri)
 		case strings.Contains(authority, "@"):
-			add("clusterEndpoints[%d]: must not contain a username or password; set %s and %s instead",
+			add("clusterEndpoints[%d]: shardUri must not contain a username or password; set %s and %s instead",
 				i, EnvUsername, EnvPassword)
-		case seen[uri]:
-			add("clusterEndpoints[%d]: duplicate endpoint %q", i, uri)
+		case seenURI[uri]:
+			add("clusterEndpoints[%d]: duplicate shardUri %q", i, uri)
 		}
-		seen[uri] = true
+		seenURI[uri] = true
 	}
 	namespaces := map[string]bool{}
 	for i, sc := range c.ShardedCollections {
@@ -272,12 +323,35 @@ func (c *Config) SlogLevel() (slog.Level, error) {
 	return 0, fmt.Errorf("logLevel must be one of debug, info, warn, error; got %q", c.LogLevel)
 }
 
-// Shards returns the clusters in order, named cluster1..clusterN, with the
-// credentials from the environment.
+// poolOptions are the connection string options that size the connection
+// pool, which minConnections and maxConnections override.
+var poolOptions = []string{"minPoolSize", "maxPoolSize"}
+
+// poolWarnings reports pool size options set in a shardUri.
+func (c *Config) poolWarnings() []string {
+	var out []string
+	for _, ep := range c.ClusterEndpoints {
+		_, query, _ := strings.Cut(ep.ShardURI, "?")
+		values, _ := url.ParseQuery(query) // malformed options are left to the driver
+		for _, key := range slices.Sorted(maps.Keys(values)) {
+			for _, opt := range poolOptions {
+				if strings.EqualFold(key, opt) {
+					out = append(out, fmt.Sprintf("shard %s: ignoring %s=%s in shardUri; using minConnections=%d and maxConnections=%d",
+						ep.ShardName, key, values.Get(key), *c.MinConnections, *c.MaxConnections))
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Shards returns the clusters in order, with the credentials from the
+// environment and the configured pool size.
 func (c *Config) Shards() []Shard {
 	out := make([]Shard, len(c.ClusterEndpoints))
-	for i, uri := range c.ClusterEndpoints {
-		out[i] = Shard{Name: fmt.Sprintf("cluster%d", i+1), URI: uri, Username: c.Username, Password: c.Password}
+	for i, ep := range c.ClusterEndpoints {
+		out[i] = Shard{Name: ep.ShardName, URI: ep.ShardURI, Username: c.Username, Password: c.Password,
+			MinPoolSize: *c.MinConnections, MaxPoolSize: *c.MaxConnections}
 	}
 	return out
 }

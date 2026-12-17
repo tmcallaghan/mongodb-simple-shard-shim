@@ -72,6 +72,29 @@ func TestConnectErrors(t *testing.T) {
 	}
 }
 
+// TestConnectPoolSizeOverridesURI checks that MinPoolSize and MaxPoolSize
+// replace the pool options of the connection string: the driver rejects
+// minPoolSize > maxPoolSize, so this URI only works once overridden.
+func TestConnectPoolSizeOverridesURI(t *testing.T) {
+	uri := cluster.URIs[0]
+	if strings.Contains(uri, "?") {
+		uri += "&"
+	} else {
+		uri += "/?"
+	}
+	uri += "minPoolSize=50&maxPoolSize=1"
+	cfg := Config{Name: "pool", URI: uri, Username: cluster.Username, Password: cluster.Password}
+	if _, err := Connect(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "minPoolSize") {
+		t.Fatalf("without override: %v", err)
+	}
+	cfg.MinPoolSize, cfg.MaxPoolSize = 1, 5
+	s, err := Connect(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close(context.Background())
+}
+
 func TestConnectCredentials(t *testing.T) {
 	if cluster.External {
 		t.Skip("creates users; local clusters only")

@@ -60,6 +60,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	log := newLogger(cfg, stderr)
+	for _, w := range cfg.Warnings {
+		log.Warn("configuration: " + w)
+	}
 	if err := serve(ctx, cfg, log); err != nil {
 		log.Error("shardshim failed", "error", err)
 		return 1
@@ -115,7 +118,7 @@ func serve(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	srv := server.New(rt, log, cfg.MaxConnections)
+	srv := server.New(rt, log, cfg.MaxClientConnections)
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(ln) }()
 	log.Info("shardshim listening", "version", version, "addr", ln.Addr().String(), "shards", len(shards),
@@ -148,7 +151,7 @@ func connectShards(ctx context.Context, cfg *config.Config) ([]*backend.Shard, e
 			defer wg.Done()
 			shards[i], errs[i] = backend.Connect(ctx, backend.Config{
 				Name: sc.Name, URI: sc.URI, Username: sc.Username, Password: sc.Password,
-				AppName: "shardshim",
+				AppName: "shardshim", MinPoolSize: sc.MinPoolSize, MaxPoolSize: sc.MaxPoolSize,
 			})
 		}()
 	}

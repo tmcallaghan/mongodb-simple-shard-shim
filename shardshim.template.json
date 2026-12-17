@@ -1,15 +1,26 @@
 {
   "clusterEndpoints": [
-    "mongodb://cluster-1.cluster-xxxxxxxxxxxx.us-east-1.docdb.amazonaws.com:27017/?replicaSet=rs0&readPreference=primary&retryWrites=false",
-    "mongodb://cluster-2.cluster-xxxxxxxxxxxx.us-east-1.docdb.amazonaws.com:27017/?replicaSet=rs0&readPreference=primary&retryWrites=false",
-    "mongodb://cluster-3.cluster-xxxxxxxxxxxx.us-east-1.docdb.amazonaws.com:27017/?replicaSet=rs0&readPreference=primary&retryWrites=false"
+    {
+      "shardName": "shard-1",
+      "shardUri": "mongodb://cluster-1.cluster-xxxxxxxxxxxx.us-east-1.docdb.amazonaws.com:27017/?replicaSet=rs0&readPreference=primary&retryWrites=false"
+    },
+    {
+      "shardName": "shard-2",
+      "shardUri": "mongodb://cluster-2.cluster-xxxxxxxxxxxx.us-east-1.docdb.amazonaws.com:27017/?replicaSet=rs0&readPreference=primary&retryWrites=false"
+    },
+    {
+      "shardName": "shard-3",
+      "shardUri": "mongodb://cluster-3.cluster-xxxxxxxxxxxx.us-east-1.docdb.amazonaws.com:27017/?replicaSet=rs0&readPreference=primary&retryWrites=false"
+    }
   ],
+  "minConnections": 0,
+  "maxConnections": 100,
   "sharded-collections": [
     { "collectionNamespace": "app.users", "shardKey": "userId" },
     { "collectionNamespace": "app.events", "shardKey": "_id" }
   ],
   "listen": "127.0.0.1:27017",
-  "maxConnections": 10000,
+  "maxClientConnections": 10000,
   "backendTimeout": "60s",
   "connectTimeout": "30s",
   "shutdownTimeout": "30s",

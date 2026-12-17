@@ -26,6 +26,10 @@ type Config struct {
 	Password string
 	// AppName is reported to the shard in the connection handshake.
 	AppName string
+	// MinPoolSize and MaxPoolSize, when MaxPoolSize is set, size the
+	// connection pool and override pool size options in URI.
+	MinPoolSize int
+	MaxPoolSize int
 }
 
 // Shard is a connected shard replica set. It implements router.Backend.
@@ -40,6 +44,9 @@ var _ router.Backend = (*Shard)(nil)
 // primary.
 func Connect(ctx context.Context, cfg Config) (*Shard, error) {
 	opts := options.Client().ApplyURI(cfg.URI).SetAppName(cfg.AppName)
+	if cfg.MaxPoolSize > 0 {
+		opts.SetMinPoolSize(uint64(cfg.MinPoolSize)).SetMaxPoolSize(uint64(cfg.MaxPoolSize))
+	}
 	if cfg.Username != "" || cfg.Password != "" {
 		cred := options.Credential{}
 		if opts.Auth != nil {

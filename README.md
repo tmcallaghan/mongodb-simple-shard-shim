@@ -70,9 +70,11 @@ The configuration is a JSON file (`-config`, default `shardshim.json`). See
 ```json
 {
   "clusterEndpoints": [
-    "mongodb://cluster-1.example.com:27017/?replicaSet=rs0&retryWrites=false",
-    "mongodb://cluster-2.example.com:27017/?replicaSet=rs0&retryWrites=false"
+    { "shardName": "shard-1", "shardUri": "mongodb://cluster-1.example.com:27017/?replicaSet=rs0&retryWrites=false" },
+    { "shardName": "shard-2", "shardUri": "mongodb://cluster-2.example.com:27017/?replicaSet=rs0&retryWrites=false" }
   ],
+  "minConnections": 0,
+  "maxConnections": 100,
   "sharded-collections": [
     { "collectionNamespace": "app.users", "shardKey": "userId" },
     { "collectionNamespace": "app.events", "shardKey": "_id" }
@@ -82,10 +84,14 @@ The configuration is a JSON file (`-config`, default `shardshim.json`). See
 
 | Field | Required | Default | Meaning |
 |---|---|---|---|
-| `clusterEndpoints` | yes | | Ordered list of cluster connection strings (`mongodb://` or `mongodb+srv://`), **without username or password**. Clusters are named `cluster1`…`clusterN` in logs and errors. **The order and the count must never change** (see [Topology guard](#topology-guard)). The first entry is cluster 1 and also holds every unsharded collection. |
+| `clusterEndpoints` | yes | | Ordered list of clusters, each `{ "shardName": "<name>", "shardUri": "<connection string>" }`. **The order and the count must never change** (see [Topology guard](#topology-guard)). The first entry is cluster 1 and also holds every unsharded collection. |
+| `clusterEndpoints[].shardName` | yes | | A name you choose to identify the cluster in logs and errors. Must be unique. Renaming a cluster is safe; moving it to another position is not. |
+| `clusterEndpoints[].shardUri` | yes | | The cluster connection string (`mongodb://` or `mongodb+srv://`), **without username or password**. Must be unique. Pool size options (`minPoolSize`, `maxPoolSize`) are overridden by `minConnections` and `maxConnections`, and a warning is logged at startup. |
+| `minConnections` | yes | | Minimum size of the connection pool to **each** cluster (≥ 0). The shim keeps at least this many connections open per cluster. |
+| `maxConnections` | yes | | Maximum size of the connection pool to **each** cluster (≥ 1, and ≥ `minConnections`). Requests wait for a free connection when the pool is full. With N clusters, the shim opens up to N × `maxConnections` backend connections. |
 | `sharded-collections` | no | `[]` | List of `{ "collectionNamespace": "<db>.<collection>", "shardKey": "<field>" }`. `shardKey` is a single top-level field name (no dots, not starting with `$`). Namespaces that are not listed are unsharded and live on cluster 1. |
 | `listen` | no | `127.0.0.1:27017` | Address clients connect to. |
-| `maxConnections` | no | `10000` | Maximum concurrent client connections. Further connections are closed immediately. |
+| `maxClientConnections` | no | `10000` | Maximum concurrent client connections to the shim. Further connections are closed immediately. |
 | `backendTimeout` | no | `"60s"` | Upper bound for the backend work of a single client command, across all clusters. |
 | `connectTimeout` | no | `"30s"` | Upper bound for connecting to all clusters (and verifying the topology) at startup. |
 | `shutdownTimeout` | no | `"30s"` | How long in-flight requests may run after a shutdown signal. |
@@ -100,6 +106,17 @@ string that contains credentials is a configuration error. Set both
 variables, or neither if the clusters don't require authentication. Other
 authentication options (`authSource`, `authMechanism`) can go in the
 connection strings.
+
+**Connection pools.** Each cluster gets its own connection pool, sized by
+`minConnections` and `maxConnections`. These two settings are the only way
+to size the pools: if a `shardUri` also sets `minPoolSize` or `maxPoolSize`,
+the shim logs a warning such as
+
+```
+level=WARN msg="configuration: shard shard-1: ignoring maxPoolSize=500 in shardUri; using minConnections=0 and maxConnections=100"
+```
+
+and uses the top-level values.
 
 The configuration is strictly validated: unknown fields, malformed
 namespaces, duplicate entries and similar mistakes are reported all at once

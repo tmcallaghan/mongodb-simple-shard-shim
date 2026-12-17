@@ -69,9 +69,15 @@ func writeConfig(t *testing.T, cfg map[string]any) string {
 	return path
 }
 
-func baseConfig(endpoints ...string) map[string]any {
+func baseConfig(uris ...string) map[string]any {
+	endpoints := make([]map[string]string, len(uris))
+	for i, uri := range uris {
+		endpoints[i] = map[string]string{"shardName": fmt.Sprintf("shard%d", i+1), "shardUri": uri}
+	}
 	return map[string]any{
 		"clusterEndpoints":    endpoints,
+		"minConnections":      0,
+		"maxConnections":      20,
 		"sharded-collections": []map[string]string{{"collectionNamespace": "maintest.users", "shardKey": "userId"}},
 		"listen":              "127.0.0.1:0",
 		"connectTimeout":      "10s",
@@ -119,11 +125,12 @@ func TestInvalidConfig(t *testing.T) {
 }
 
 func TestUnreachableCluster(t *testing.T) {
-	cfg := baseConfig(fmt.Sprintf("mongodb://127.0.0.1:%d/?serverSelectionTimeoutMS=200", testutil.FreePort()))
+	cfg := baseConfig(fmt.Sprintf("mongodb://127.0.0.1:%d/?serverSelectionTimeoutMS=200&maxPoolSize=3", testutil.FreePort()))
 	cfg["connectTimeout"] = "500ms"
 	var out syncBuffer
 	if code := run(context.Background(), []string{"-config", writeConfig(t, cfg)}, &out, &out); code != 1 ||
-		!strings.Contains(out.String(), "cluster1: cannot reach primary") {
+		!strings.Contains(out.String(), "shard1: cannot reach primary") ||
+		!strings.Contains(out.String(), "shard shard1: ignoring maxPoolSize=3 in shardUri") {
 		t.Fatalf("code %d output %q", code, out.String())
 	}
 }
