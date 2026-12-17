@@ -19,8 +19,11 @@ test-race:
 	$(GO) test -race ./...
 
 ## cover: run every test with module-wide coverage and fail below 100%
+# -count=1 disables cached test results: with -coverpkg=./... every package's
+# profile covers the whole module, and Go 1.25 reuses a package's cached
+# profile even when other covered packages changed, leaving stale blocks.
 cover:
-	$(GO) test -coverpkg=./... -coverprofile=coverage.out ./...
+	$(GO) test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
 	scripts/check-coverage.sh coverage.out
 
 ## bench: run the Go micro-benchmarks (routing, hashing) without any database
