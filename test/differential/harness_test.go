@@ -1,0 +1,864 @@
+// Package differential compares the shim with a plain, unsharded MongoDB.
+//
+// Every test runs the same operations against two deployments:
+//
+//   - the shim, routing to 3 clusters (local single-node replica sets by
+//     default, or the clusters in SHARDSHIM_TEST_SHARD_URIS), and
+//   - a reference: one unsharded deployment (a local standalone mongod with a
+//     direct connection by default, or SHARDSHIM_TEST_REFERENCE_URI).
+//
+// After every step the harness checks that
+//
+//  1. both replies are identical, after removing the fields that only
+//     describe a particular server (cluster times, op times, election ids);
+//  2. the complete contents of every test collection are identical: the
+//     union of the 3 clusters, read directly, equals the reference;
+//  3. every document is on the cluster that owns its shard key, and every
+//     unsharded document is on cluster 1.
+//
+// A step must also have the outcome it declares (success, a given error
+// code, a number of write errors or documents), so that two identical
+// failures caused by a broken test cannot pass as parity.
+//
+// Only operations the shim supports are compared. Commands the shim rejects
+// on purpose are covered by test/e2e. Every command the shim handles must be
+// listed in coveredCommands (coverage_test.go); TestEveryHandledCommandIsCovered
+// fails when the shim starts handling a command that has no differential
+// test. When support for a command, an option or an operator is added to the
+// shim, add differential cases for it here.
+//
+// Intentional differences between the shim and a single server are listed
+// in README.md ("Differential tests") and are not compared: the mongos-style
+// handshake fields, cluster-local uniqueness of _id when _id is not the shard
+// key, and generated ObjectIds (which differ between any two servers).
+package differential
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tmcallaghan/mongodb-simple-shard-shim/internal/backend"
+	"github.com/tmcallaghan/mongodb-simple-shard-shim/internal/router"
+	"github.com/tmcallaghan/mongodb-simple-shard-shim/internal/server"
+	"github.com/tmcallaghan/mongodb-simple-shard-shim/internal/shardkey"
+	"github.com/tmcallaghan/mongodb-simple-shard-shim/internal/testutil"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+)
+
+const numShards = 3
+
+var (
+	cluster   *testutil.Cluster
+	reference *testutil.Reference
+	bg        = context.Background()
+	// documentDB is set when the clusters and the reference are Amazon
+	// DocumentDB, whose supported features and error codes differ from
+	// MongoDB's (see onDocumentDB).
+	documentDB bool
+)
+
+// isDocumentDB reports whether uri names an Amazon DocumentDB endpoint.
+func isDocumentDB(uri string) bool {
+	return strings.Contains(uri, ".docdb.amazonaws.com") || strings.Contains(uri, ".docdb-elastic.amazonaws.com")
+}
+
+func TestMain(m *testing.M) {
+	os.Exit(run(m))
+}
+
+func run(m *testing.M) int {
+	var err error
+	if cluster, err = testutil.Start(numShards); err != nil {
+		fmt.Fprintln(os.Stderr, "differential:", err)
+		return 1
+	}
+	defer cluster.Stop()
+	if reference, err = testutil.StartReference(); err != nil {
+		fmt.Fprintln(os.Stderr, "differential:", err)
+		return 1
+	}
+	defer reference.Stop()
+	if slices.Contains(cluster.URIs, reference.URI) {
+		fmt.Fprintln(os.Stderr, "differential: the reference deployment must not be one of the shards")
+		return 1
+	}
+	documentDB = isDocumentDB(reference.URI)
+	for _, uri := range cluster.URIs {
+		if isDocumentDB(uri) != documentDB {
+			fmt.Fprintln(os.Stderr, "differential: the shards and the reference must all be DocumentDB, or none of them")
+			return 1
+		}
+	}
+	return m.Run()
+}
+
+// Test collections, relative to harness.db.
+const (
+	usersColl = "users" // sharded on userId
+	byIDColl  = "byid"  // sharded on _id
+	plainColl = "plain" // unsharded, on cluster 1
+)
+
+// shardKeys maps the sharded test collections to their shard key.
+var shardKeys = map[string]string{usersColl: "userId", byIDColl: "_id", validatedColl: "userId"}
+
+// validatedColl is sharded on userId and created with a validator by the
+// tests that need one.
+const validatedColl = "validated"
+
+// collections lists every collection whose contents are compared.
+var collections = []string{usersColl, byIDColl, plainColl, validatedColl}
+
+// harness is one test's view of both deployments, using a fresh database
+// whose name is the same on the reference and on every cluster.
+type harness struct {
+	t      tester
+	db     string
+	shim   *mongo.Database   // through the shim
+	ref    *mongo.Database   // the reference
+	shards []*mongo.Database // each cluster, directly
+	// generated marks collections that hold documents whose ObjectId _id was
+	// generated by a server; such ids are masked before comparing.
+	generated map[string]bool
+}
+
+// tester is the part of *testing.T the harness uses. The harness self-tests
+// replace it to observe the failures the harness reports.
+type tester interface {
+	Helper()
+	Error(args ...any)
+	Errorf(format string, args ...any)
+	Fatal(args ...any)
+	Fatalf(format string, args ...any)
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	h := &harness{t: t, db: fmt.Sprintf("diff_%d", time.Now().UnixNano()), generated: map[string]bool{}}
+	var backends []router.Backend
+	for i, uri := range cluster.URIs {
+		s, err := backend.Connect(bg, backend.Config{Name: fmt.Sprintf("cluster%d", i+1), URI: uri,
+			Username: cluster.Username, Password: cluster.Password, AppName: "differential"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close(bg) })
+		backends = append(backends, s)
+		h.shards = append(h.shards, connect(t, cluster.ClientOptions(uri)).Database(h.db))
+	}
+	keys := map[string]string{}
+	for coll, key := range shardKeys {
+		keys[h.db+"."+coll] = key
+	}
+	srv := server.New(router.New(backends, router.Options{ShardKeys: keys, Timeout: time.Minute}),
+		slog.New(slog.NewTextHandler(testWriter{t}, &slog.HandlerOptions{Level: slog.LevelWarn})), 1000)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Shutdown(bg) })
+	h.shim = connect(t, options.Client().ApplyURI("mongodb://"+ln.Addr().String()+"/")).Database(h.db)
+	h.ref = connect(t, reference.ClientOptions()).Database(h.db)
+	t.Cleanup(func() {
+		h.ref.Drop(bg)
+		for _, s := range h.shards {
+			s.Drop(bg)
+		}
+	})
+	return h
+}
+
+// connect returns a client that is disconnected when the test ends.
+// Cleanups run last-in first-out, so it is still connected when the
+// databases are dropped.
+func connect(t *testing.T, o *options.ClientOptions) *mongo.Client {
+	t.Helper()
+	c, err := mongo.Connect(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Disconnect(bg) })
+	return c
+}
+
+type testWriter struct{ t *testing.T }
+
+func (w testWriter) Write(p []byte) (int, error) {
+	w.t.Log(strings.TrimSpace(string(p)))
+	return len(p), nil
+}
+
+// ---------------------------------------------------------------------------
+// Step options
+
+type stepOpts struct {
+	code           int32 // expected error code; 0 means the step must succeed
+	writeErrors    int   // expected number of write errors
+	docs           int   // expected number of documents returned by a find; -1 means at least one
+	generatesIDs   bool  // the step makes a server generate ObjectId _ids
+	unacknowledged bool  // the step is a w:0 write; compare the state until it converges
+}
+
+type stepOpt func(*stepOpts)
+
+// wantError declares that the step fails on both deployments with code.
+func wantError(code int32) stepOpt { return func(o *stepOpts) { o.code = code } }
+
+// wantWriteErrors declares that the write reports n write errors.
+func wantWriteErrors(n int) stepOpt { return func(o *stepOpts) { o.writeErrors = n } }
+
+// wantDocs declares how many documents a find returns. By default a find
+// must return at least one, so that two empty results cannot hide a broken
+// filter.
+func wantDocs(n int) stepOpt { return func(o *stepOpts) { o.docs = n } }
+
+// generatesIDs declares that a server generates ObjectId _ids in coll.
+// Generated ids differ between the deployments, so they are masked in
+// replies (upserted[]._id) and in the compared collection contents.
+func generatesIDs() stepOpt { return func(o *stepOpts) { o.generatesIDs = true } }
+
+// unacknowledged declares a w:0 write: there is no reply to compare, and the
+// collection contents are compared until they converge.
+func unacknowledged() stepOpt { return func(o *stepOpts) { o.unacknowledged = true } }
+
+// onDocumentDB replaces the expected outcome (wantError, wantWriteErrors,
+// wantDocs) with the one in opts when the deployments are DocumentDB, which
+// lacks some MongoDB features and reports some errors with other codes. The
+// shim's replies and data are still compared with the reference's: only
+// what both are expected to return changes. It must follow the other
+// expectation options.
+func onDocumentDB(opts ...stepOpt) stepOpt {
+	return func(o *stepOpts) {
+		if !documentDB {
+			return
+		}
+		o.code, o.writeErrors, o.docs = 0, 0, -1
+		for _, f := range opts {
+			f(o)
+		}
+	}
+}
+
+func parseOpts(opts []stepOpt) stepOpts {
+	o := stepOpts{docs: -1}
+	for _, f := range opts {
+		if f != nil {
+			f(&o)
+		}
+	}
+	return o
+}
+
+// ---------------------------------------------------------------------------
+// Running steps
+
+// command runs a raw command document on both deployments and compares the
+// replies and the resulting collection contents. find commands are compared
+// by their complete result (see find).
+func (h *harness) command(name string, cmd bson.D, opts ...stepOpt) {
+	h.t.Helper()
+	o := parseOpts(opts)
+	if o.generatesIDs {
+		h.generated[cmd[0].Value.(string)] = true
+	}
+	if cmd[0].Key == "find" {
+		h.find(name, cmd, o)
+		h.compareState(name, o)
+		return
+	}
+	shim := replyOf(h.shim.RunCommand(bg, cmd))
+	ref := replyOf(h.ref.RunCommand(bg, cmd))
+	if !o.unacknowledged {
+		h.checkOutcome(name, "shim", shim, o)
+		h.checkOutcome(name, "reference", ref, o)
+		if s, r := h.normalizeReply(shim.doc), h.normalizeReply(ref.doc); s != r {
+			h.t.Errorf("%s: replies differ\n  shim:      %s\n  reference: %s", name, s, r)
+		}
+	}
+	h.compareState(name, o)
+}
+
+// result is a command reply, or the error reply of a failed command.
+type result struct {
+	doc bson.Raw
+	err error // the driver's error, if any
+}
+
+func replyOf(sr *mongo.SingleResult) result {
+	raw, err := sr.Raw()
+	if len(raw) == 0 {
+		if r := errorReply(err); r != nil {
+			raw = r
+		}
+	}
+	return result{doc: raw, err: err}
+}
+
+// errorReply returns the server reply carried by a driver error.
+func errorReply(err error) bson.Raw {
+	var ce mongo.CommandError
+	if errors.As(err, &ce) {
+		return ce.Raw
+	}
+	var we mongo.WriteException
+	if errors.As(err, &we) {
+		return we.Raw
+	}
+	return nil
+}
+
+func (h *harness) checkOutcome(name, side string, r result, o stepOpts) {
+	h.t.Helper()
+	if len(r.doc) == 0 {
+		h.t.Fatalf("%s: %s: no reply: %v", name, side, r.err)
+	}
+	ok, _ := r.doc.Lookup("ok").AsFloat64OK()
+	code, _ := r.doc.Lookup("code").AsInt64OK()
+	switch {
+	case o.code == 0 && ok != 1:
+		h.t.Errorf("%s: %s failed: %s", name, side, ext(r.doc))
+	case o.code != 0 && (ok != 0 || int32(code) != o.code):
+		h.t.Errorf("%s: %s: want error code %d, got %s", name, side, o.code, ext(r.doc))
+	}
+	we, _ := r.doc.Lookup("writeErrors").ArrayOK()
+	if vals, _ := we.Values(); len(vals) != o.writeErrors {
+		h.t.Errorf("%s: %s: want %d write errors, got %s", name, side, o.writeErrors, ext(r.doc))
+	}
+}
+
+// find runs a find command through the shim, whose first batch must hold the
+// complete result (the shim does not support cursors), and on the
+// reference, where the cursor is iterated to the end. The results are
+// compared in order if the command sorts, and as multisets otherwise.
+func (h *harness) find(name string, cmd bson.D, o stepOpts) {
+	h.t.Helper()
+	shimRes := replyOf(h.shim.RunCommand(bg, cmd))
+	var shimDocs []bson.Raw
+	if shimRes.err == nil {
+		c, ok := shimRes.doc.Lookup("cursor").DocumentOK()
+		if !ok {
+			h.t.Fatalf("%s: shim reply has no cursor: %s", name, ext(shimRes.doc))
+		}
+		if id := c.Lookup("id").Int64(); id != 0 {
+			h.t.Errorf("%s: shim returned an open cursor %d", name, id)
+		}
+		if ns := c.Lookup("ns").StringValue(); ns != h.db+"."+cmd[0].Value.(string) {
+			h.t.Errorf("%s: shim cursor ns %q", name, ns)
+		}
+		vals, _ := c.Lookup("firstBatch").Array().Values()
+		for _, v := range vals {
+			shimDocs = append(shimDocs, v.Document())
+		}
+	}
+	var refDocs []bson.Raw
+	var refErr error
+	cur, err := h.ref.RunCommandCursor(bg, cmd)
+	if err == nil {
+		for cur.Next(bg) {
+			refDocs = append(refDocs, slices.Clone(cur.Current))
+		}
+		err = cur.Err()
+		cur.Close(bg)
+	}
+	refErr = err
+
+	if o.code != 0 {
+		for side, e := range map[string]error{"shim": shimRes.err, "reference": refErr} {
+			var se mongo.ServerError
+			if !errors.As(e, &se) || !se.HasErrorCode(int(o.code)) {
+				h.t.Errorf("%s: %s: want error code %d, got %s", name, side, o.code, describeError(e))
+			}
+		}
+		refReply := errorReply(refErr)
+		if len(shimRes.doc) == 0 || len(refReply) == 0 {
+			h.t.Errorf("%s: missing error reply\n  shim:      %v\n  reference: %v", name, shimRes.err, refErr)
+		}
+		if s, r := h.normalizeReply(shimRes.doc), h.normalizeReply(refReply); s != r {
+			h.t.Errorf("%s: error replies differ\n  shim:      %s\n  reference: %s", name, s, r)
+		}
+		return
+	}
+	if shimRes.err != nil || refErr != nil {
+		h.t.Errorf("%s: find failed\n  shim:      %s\n  reference: %s", name, describeError(shimRes.err), describeError(refErr))
+		return
+	}
+	if o.docs >= 0 && len(refDocs) != o.docs {
+		h.t.Errorf("%s: reference returned %d documents, the test expects %d", name, len(refDocs), o.docs)
+	}
+	if o.docs < 0 && len(refDocs) == 0 {
+		h.t.Errorf("%s: reference returned no documents; use wantDocs(0) if that is intended", name)
+	}
+	sorted := false
+	for _, e := range cmd {
+		if e.Key == "sort" {
+			sorted = true
+		}
+	}
+	coll := cmd[0].Value.(string)
+	h.compareDocs(name+": results", h.texts(shimDocs, coll), h.texts(refDocs, coll), sorted)
+}
+
+// driver runs fn, a sequence of driver API calls, against both deployments
+// and compares what it returns (see describe) and the resulting collection
+// contents. fn receives the database to use.
+func (h *harness) driver(name string, fn func(db *mongo.Database) (any, error), opts ...stepOpt) {
+	h.t.Helper()
+	o := parseOpts(opts)
+	sv, serr := fn(h.shim)
+	rv, rerr := fn(h.ref)
+	for side, e := range map[string]error{"shim": serr, "reference": rerr} {
+		var se mongo.ServerError
+		switch {
+		case o.code == 0 && o.writeErrors == 0 && e != nil:
+			h.t.Errorf("%s: %s failed: %v", name, side, e)
+		case o.code != 0 && (!errors.As(e, &se) || !se.HasErrorCode(int(o.code))):
+			h.t.Errorf("%s: %s: want error code %d, got %v", name, side, o.code, e)
+		case o.writeErrors != 0 && writeErrorCount(e) != o.writeErrors:
+			h.t.Errorf("%s: %s: want %d write errors, got %v", name, side, o.writeErrors, e)
+		}
+	}
+	if s, r := describe(sv, serr), describe(rv, rerr); s != r {
+		h.t.Errorf("%s: results differ\n  shim:      %s\n  reference: %s", name, s, r)
+	}
+	h.compareState(name, o)
+}
+
+func writeErrorCount(err error) int {
+	var we mongo.WriteException
+	if errors.As(err, &we) {
+		return len(we.WriteErrors)
+	}
+	var bwe mongo.BulkWriteException
+	if errors.As(err, &bwe) {
+		return len(bwe.WriteErrors)
+	}
+	return 0
+}
+
+// describe renders a driver result and error deterministically: BSON as
+// canonical extended JSON, other values with %+v (which sorts map keys), and
+// errors by their codes and messages.
+func describe(v any, err error) string {
+	var s string
+	switch x := v.(type) {
+	case nil:
+		s = "<nil>"
+	case bson.Raw:
+		s = ext(x)
+	case []bson.Raw:
+		parts := make([]string, len(x))
+		for i, d := range x {
+			parts[i] = ext(d)
+		}
+		s = "[" + strings.Join(parts, ", ") + "]"
+	default:
+		s = fmt.Sprintf("%+v", deref(v))
+	}
+	return s + " / error: " + describeError(err)
+}
+
+func deref(v any) any {
+	switch x := v.(type) {
+	case *mongo.InsertOneResult:
+		if x != nil {
+			return *x
+		}
+	case *mongo.InsertManyResult:
+		if x != nil {
+			return *x
+		}
+	case *mongo.UpdateResult:
+		if x != nil {
+			return *x
+		}
+	case *mongo.DeleteResult:
+		if x != nil {
+			return *x
+		}
+	case *mongo.BulkWriteResult:
+		if x != nil {
+			return *x
+		}
+	default:
+		return v
+	}
+	return "<nil result>"
+}
+
+func describeError(err error) string {
+	var we mongo.WriteException
+	var bwe mongo.BulkWriteException
+	var ce mongo.CommandError
+	switch {
+	case err == nil:
+		return "<nil>"
+	case errors.As(err, &we):
+		return fmt.Sprintf("WriteException%s wce=%v", writeErrors(we.WriteErrors), we.WriteConcernError)
+	case errors.As(err, &bwe):
+		var wes mongo.WriteErrors
+		for _, e := range bwe.WriteErrors {
+			wes = append(wes, e.WriteError)
+		}
+		return fmt.Sprintf("BulkWriteException%s wce=%v", writeErrors(wes), bwe.WriteConcernError)
+	case errors.As(err, &ce):
+		return fmt.Sprintf("CommandError{%d %s %q}", ce.Code, ce.Name, ce.Message)
+	}
+	return err.Error()
+}
+
+func writeErrors(wes mongo.WriteErrors) string {
+	var parts []string
+	for _, e := range wes {
+		parts = append(parts, fmt.Sprintf("{index:%d code:%d %q}", e.Index, e.Code, e.Message))
+	}
+	return "[" + strings.Join(parts, " ") + "]"
+}
+
+// ---------------------------------------------------------------------------
+// Normalization
+
+// serverFields are reply fields that describe one particular server, and
+// that the shim strips from cluster replies.
+var serverFields = map[string]bool{
+	"$clusterTime": true, "operationTime": true, "electionId": true, "opTime": true,
+	"lastCommittedOpTime": true, "topologyVersion": true, "$gleStats": true,
+}
+
+const generatedID = "<generated ObjectId>"
+
+// convergeTimeout bounds how long the contents may take to match after an
+// unacknowledged write.
+var convergeTimeout = 10 * time.Second
+
+// normalizeReply renders a reply as canonical extended JSON with its
+// top-level fields sorted (the shim builds merged replies in its own field
+// order), server-specific fields removed, the fields of each write error
+// sorted, and generated upserted ids masked if a step generated ids.
+func (h *harness) normalizeReply(doc bson.Raw) string {
+	if len(doc) == 0 {
+		return "<no reply>"
+	}
+	elems, err := doc.Elements()
+	if err != nil {
+		h.t.Fatalf("invalid reply: %v", err)
+	}
+	var out bson.D
+	for _, e := range elems {
+		k, v := e.Key(), e.Value()
+		if serverFields[k] {
+			continue
+		}
+		var val any = v
+		switch k {
+		case "writeErrors":
+			val = h.mapArray(v, func(d bson.Raw) any { return sortedFields(d) })
+		case "upserted":
+			val = h.mapArray(v, func(d bson.Raw) any { return h.maskID(d) })
+		}
+		out = append(out, bson.E{Key: k, Value: val})
+	}
+	slices.SortFunc(out, func(a, b bson.E) int { return cmp.Compare(a.Key, b.Key) })
+	return ext(out)
+}
+
+func (h *harness) mapArray(v bson.RawValue, f func(bson.Raw) any) any {
+	arr, ok := v.ArrayOK()
+	if !ok {
+		return v
+	}
+	vals, _ := arr.Values()
+	out := bson.A{}
+	for _, e := range vals {
+		if d, ok := e.DocumentOK(); ok {
+			out = append(out, f(d))
+		} else {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func sortedFields(d bson.Raw) bson.D {
+	elems, _ := d.Elements()
+	out := make(bson.D, len(elems))
+	for i, e := range elems {
+		out[i] = bson.E{Key: e.Key(), Value: e.Value()}
+	}
+	slices.SortFunc(out, func(a, b bson.E) int { return cmp.Compare(a.Key, b.Key) })
+	return out
+}
+
+// maskID replaces an ObjectId _id with a placeholder if any step of the test
+// generated ids. Documents keep their field order.
+func (h *harness) maskID(d bson.Raw) any {
+	if len(h.generated) == 0 {
+		return d
+	}
+	elems, _ := d.Elements()
+	out := make(bson.D, len(elems))
+	for i, e := range elems {
+		out[i] = bson.E{Key: e.Key(), Value: e.Value()}
+		if e.Key() == "_id" && e.Value().Type == bson.TypeObjectID {
+			out[i].Value = generatedID
+		}
+	}
+	return out
+}
+
+func ext(v any) string {
+	b, err := bson.MarshalExtJSON(v, true, false)
+	if err != nil {
+		return fmt.Sprintf("<unprintable %T: %v>", v, err)
+	}
+	return string(b)
+}
+
+// texts renders documents as canonical extended JSON, masking generated ids
+// if coll has them.
+func (h *harness) texts(docs []bson.Raw, coll string) []string {
+	out := make([]string, len(docs))
+	for i, d := range docs {
+		if h.generated[coll] {
+			out[i] = ext(h.maskID(d))
+		} else {
+			out[i] = ext(d)
+		}
+	}
+	return out
+}
+
+// compareDocs compares two document lists, in order or as multisets.
+func (h *harness) compareDocs(what string, shim, ref []string, ordered bool) {
+	h.t.Helper()
+	if !ordered {
+		shim, ref = slices.Clone(shim), slices.Clone(ref)
+		slices.Sort(shim)
+		slices.Sort(ref)
+	}
+	if slices.Equal(shim, ref) {
+		return
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s differ: shim has %d documents, reference %d", what, len(shim), len(ref))
+	shown := 0
+	for i := 0; i < max(len(shim), len(ref)) && shown < 5; i++ {
+		var s, r string
+		if i < len(shim) {
+			s = shim[i]
+		}
+		if i < len(ref) {
+			r = ref[i]
+		}
+		if s != r {
+			fmt.Fprintf(&b, "\n  [%d] shim:      %s\n  [%d] reference: %s", i, truncate(s), i, truncate(r))
+			shown++
+		}
+	}
+	h.t.Error(b.String())
+}
+
+func truncate(s string) string {
+	if len(s) > 300 {
+		return s[:300] + fmt.Sprintf("... (%d bytes)", len(s))
+	}
+	return s
+}
+
+// ---------------------------------------------------------------------------
+// Collection contents
+
+// compareState compares the contents of every test collection on the
+// reference with the union of the clusters, and checks that each document
+// is on the right cluster. For unacknowledged writes it retries until the
+// contents match or convergeTimeout passes.
+func (h *harness) compareState(step string, o stepOpts) {
+	h.t.Helper()
+	deadline := time.Now().Add(convergeTimeout)
+	for {
+		problems := h.stateProblems()
+		if len(problems) == 0 {
+			return
+		}
+		if !o.unacknowledged || time.Now().After(deadline) {
+			for _, p := range problems {
+				h.t.Errorf("%s: %s", step, p)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (h *harness) stateProblems() []string {
+	var problems []string
+	for _, coll := range collections {
+		ref := h.all(h.ref, coll)
+		var shim []bson.Raw
+		for s, db := range h.shards {
+			docs := h.all(db, coll)
+			for _, d := range docs {
+				if want := h.owner(coll, d); want != s {
+					problems = append(problems, fmt.Sprintf("%s: document on cluster %d belongs on cluster %d: %s",
+						coll, s+1, want+1, truncate(ext(d))))
+				}
+			}
+			shim = append(shim, docs...)
+		}
+		st, rt := h.texts(shim, coll), h.texts(ref, coll)
+		slices.Sort(st)
+		slices.Sort(rt)
+		if !slices.Equal(st, rt) {
+			problems = append(problems, h.stateDiff(coll, st, rt))
+		}
+	}
+	return problems
+}
+
+func (h *harness) stateDiff(coll string, shim, ref []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "contents of %s differ: shim clusters hold %d documents, reference %d", coll, len(shim), len(ref))
+	onlyShim, onlyRef := multisetDiff(shim, ref), multisetDiff(ref, shim)
+	for i, d := range onlyShim {
+		if i == 5 {
+			fmt.Fprintf(&b, "\n  ... %d more only on the shim", len(onlyShim)-5)
+			break
+		}
+		fmt.Fprintf(&b, "\n  only on the shim:      %s", truncate(d))
+	}
+	for i, d := range onlyRef {
+		if i == 5 {
+			fmt.Fprintf(&b, "\n  ... %d more only on the reference", len(onlyRef)-5)
+			break
+		}
+		fmt.Fprintf(&b, "\n  only on the reference: %s", truncate(d))
+	}
+	return b.String()
+}
+
+// multisetDiff returns the elements of a (sorted) missing from b (sorted).
+func multisetDiff(a, b []string) []string {
+	var out []string
+	j := 0
+	for _, x := range a {
+		for j < len(b) && b[j] < x {
+			j++
+		}
+		if j < len(b) && b[j] == x {
+			j++
+			continue
+		}
+		out = append(out, x)
+	}
+	return out
+}
+
+func (h *harness) all(db *mongo.Database, coll string) []bson.Raw {
+	h.t.Helper()
+	cur, err := db.Collection(coll).Find(bg, bson.D{})
+	if err != nil {
+		h.t.Fatalf("reading %s: %v", coll, err)
+	}
+	var docs []bson.Raw
+	for cur.Next(bg) {
+		docs = append(docs, slices.Clone(cur.Current))
+	}
+	if err := cur.Err(); err != nil {
+		h.t.Fatalf("reading %s: %v", coll, err)
+	}
+	cur.Close(bg)
+	return docs
+}
+
+// owner returns the cluster index that must hold d.
+func (h *harness) owner(coll string, d bson.Raw) int {
+	key, sharded := shardKeys[coll]
+	if !sharded {
+		return 0
+	}
+	v, err := d.LookupErr(key)
+	if err != nil {
+		h.t.Fatalf("%s document without shard key %q: %s", coll, key, ext(d))
+	}
+	return shardOfValue(h.t, bsoncore.Value{Type: bsoncore.Type(v.Type), Data: v.Value})
+}
+
+func shardOfValue(t tester, v bsoncore.Value) int {
+	c, err := shardkey.Canonical(v)
+	if err != nil {
+		t.Fatalf("shard key %v: %v", v, err)
+	}
+	return shardkey.ShardFor(c, numShards)
+}
+
+// shardOf returns the cluster index that owns shard key value v.
+func shardOf(t *testing.T, v any) int {
+	t.Helper()
+	typ, data, err := bson.MarshalValue(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return shardOfValue(t, bsoncore.Value{Type: bsoncore.Type(typ), Data: data})
+}
+
+// keysOn returns n distinct int64 shard key values owned by cluster index
+// shard, starting the search at from.
+func keysOn(t *testing.T, shard, n int, from int64) []int64 {
+	var out []int64
+	for v := from; len(out) < n; v++ {
+		if shardOf(t, v) == shard {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Setup shared by both deployments
+
+// createIndex creates an index directly on the reference and on every
+// cluster (the shim does not support index commands).
+func (h *harness) createIndex(coll string, m mongo.IndexModel) {
+	h.t.Helper()
+	for _, db := range append([]*mongo.Database{h.ref}, h.shards...) {
+		if _, err := db.Collection(coll).Indexes().CreateOne(bg, m); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+}
+
+// createCollection creates a collection directly on the reference and on
+// every cluster.
+func (h *harness) createCollection(coll string, o *options.CreateCollectionOptionsBuilder) {
+	h.t.Helper()
+	for _, db := range append([]*mongo.Database{h.ref}, h.shards...) {
+		if err := db.CreateCollection(bg, coll, o); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+}
+
+// insert inserts docs through both deployments with an unordered insert
+// command and compares the outcome; it is the usual way to seed data.
+func (h *harness) insert(coll string, docs ...any) {
+	h.t.Helper()
+	h.command("seed "+coll, bson.D{{Key: "insert", Value: coll}, {Key: "documents", Value: bson.A(docs)},
+		{Key: "ordered", Value: false}})
+}
+
+// d is shorthand for building documents.
+type d = bson.D
+
+func e(k string, v any) bson.E { return bson.E{Key: k, Value: v} }

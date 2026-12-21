@@ -1,15 +1,25 @@
-// Package testutil starts throw-away single-node mongod replica sets for
-// integration tests, or points tests at externally provided shards.
+// Package testutil starts throw-away mongod processes for integration tests,
+// or points tests at externally provided deployments.
 //
 // Tests use real shards in one of two ways:
 //
-//   - By default, n local replica sets are started from the mongod binary
-//     found in $SHARDSHIM_MONGOD, $PATH or ~/.local/mongodb/bin (see
-//     "make mongod").
+//   - By default, n local single-node replica sets are started from the
+//     mongod binary found in $SHARDSHIM_MONGOD, $PATH or ~/.local/mongodb/bin
+//     (see "make mongod").
 //   - If $SHARDSHIM_TEST_SHARD_URIS is set (comma-separated connection
 //     strings without credentials, for example DocumentDB clusters), those
 //     are used instead, authenticating with $MONGO_3S_USERNAME and
 //     $MONGO_3S_PASSWORD.
+//
+// Differential tests additionally need a reference deployment, a single
+// unsharded MongoDB that the shim's results are compared with:
+//
+//   - By default, a local standalone mongod (no replica set) is started and
+//     reached with a direct connection.
+//   - If $SHARDSHIM_TEST_REFERENCE_URI is set, that deployment is used
+//     instead, with the same credentials as the external shards. It is
+//     required when $SHARDSHIM_TEST_SHARD_URIS is set, so that external
+//     shards are never compared with a local mongod.
 package testutil
 
 import (
@@ -30,18 +40,21 @@ import (
 
 // Environment variables understood by the package.
 const (
-	EnvMongod    = "SHARDSHIM_MONGOD"
-	EnvShardURIs = "SHARDSHIM_TEST_SHARD_URIS"
+	EnvMongod       = "SHARDSHIM_MONGOD"
+	EnvShardURIs    = "SHARDSHIM_TEST_SHARD_URIS"
+	EnvReferenceURI = "SHARDSHIM_TEST_REFERENCE_URI"
 )
 
-// StartTimeout bounds how long a replica set may take to elect a primary.
+// StartTimeout bounds how long a mongod may take to accept writes (for a
+// replica set, to elect a primary).
 var StartTimeout = 60 * time.Second
 
 // StopTimeout is how long Stop waits after SIGTERM before killing mongod.
 var StopTimeout = 10 * time.Second
 
-// ReplicaSet is a running single-node replica set.
-type ReplicaSet struct {
+// Mongod is a running local mongod process: a single-node replica set or a
+// standalone server.
+type Mongod struct {
 	URI  string
 	Name string
 	cmd  *exec.Cmd
@@ -56,7 +69,7 @@ type Cluster struct {
 	Username string
 	Password string
 	External bool
-	sets     []*ReplicaSet
+	sets     []*Mongod
 }
 
 // MongodPath locates the mongod binary.
@@ -123,31 +136,51 @@ func (c *Cluster) ClientOptions(uri string) *options.ClientOptions {
 
 // StartReplicaSet starts mongod at path as a single-node replica set named
 // name on a free local port and waits for it to become primary.
-func StartReplicaSet(path, name string) (*ReplicaSet, error) {
+func StartReplicaSet(path, name string) (*Mongod, error) {
+	return startMongod(path, name, true)
+}
+
+// StartStandalone starts mongod at path as a standalone server (not a
+// replica set member) on a free local port and waits until it accepts
+// writes. Its URI uses a direct connection. name labels the data directory.
+func StartStandalone(path, name string) (*Mongod, error) {
+	return startMongod(path, name, false)
+}
+
+func startMongod(path, name string, replSet bool) (*Mongod, error) {
 	dir, err := os.MkdirTemp("", "shardshim-"+name+"-")
 	if err != nil {
 		return nil, err
 	}
 	port := FreePort()
-	rs := &ReplicaSet{Name: name, dir: dir, URI: fmt.Sprintf("mongodb://127.0.0.1:%d/?replicaSet=%s", port, name)}
-	rs.cmd = exec.Command(path, "--replSet", name, "--port", fmt.Sprint(port), "--bind_ip", "127.0.0.1",
+	m := &Mongod{Name: name, dir: dir, URI: fmt.Sprintf("mongodb://127.0.0.1:%d/?directConnection=true", port)}
+	args := []string{"--port", fmt.Sprint(port), "--bind_ip", "127.0.0.1",
 		"--dbpath", dir, "--logpath", filepath.Join(dir, "mongod.log"), "--wiredTigerCacheSizeGB", "0.25",
-		"--setParameter", "diagnosticDataCollectionEnabled=false")
-	rs.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := rs.cmd.Start(); err != nil {
+		"--setParameter", "diagnosticDataCollectionEnabled=false"}
+	kind := "standalone mongod"
+	if replSet {
+		m.URI = fmt.Sprintf("mongodb://127.0.0.1:%d/?replicaSet=%s", port, name)
+		args = append([]string{"--replSet", name}, args...)
+		kind = "replica set"
+	}
+	m.cmd = exec.Command(path, args...)
+	m.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := m.cmd.Start(); err != nil {
 		os.RemoveAll(dir)
 		return nil, fmt.Errorf("starting %s: %w", path, err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), StartTimeout)
 	defer cancel()
-	if err := initiate(ctx, port, name); err != nil {
-		rs.Stop()
-		return nil, fmt.Errorf("replica set %s did not start: %w (log: %s)", name, err, filepath.Join(dir, "mongod.log"))
+	if err := waitWritable(ctx, port, name, replSet); err != nil {
+		m.Stop()
+		return nil, fmt.Errorf("%s %s did not start: %w (log: %s)", kind, name, err, filepath.Join(dir, "mongod.log"))
 	}
-	return rs, nil
+	return m, nil
 }
 
-func initiate(ctx context.Context, port int, name string) error {
+// waitWritable waits until the mongod on port accepts writes, first
+// initiating it as the single-member replica set name if replSet is set.
+func waitWritable(ctx context.Context, port int, name string, replSet bool) error {
 	client, _ := mongo.Connect(options.Client().
 		ApplyURI(fmt.Sprintf("mongodb://127.0.0.1:%d/?directConnection=true", port)).
 		SetServerSelectionTimeout(time.Second))
@@ -156,7 +189,7 @@ func initiate(ctx context.Context, port int, name string) error {
 	cfg := bson.D{{Key: "_id", Value: name}, {Key: "members", Value: bson.A{
 		bson.D{{Key: "_id", Value: 0}, {Key: "host", Value: fmt.Sprintf("127.0.0.1:%d", port)}},
 	}}}
-	initiated := false
+	initiated := !replSet
 	for {
 		if !initiated {
 			err := admin.RunCommand(ctx, bson.D{{Key: "replSetInitiate", Value: cfg}}).Err()
@@ -179,20 +212,71 @@ func initiate(ctx context.Context, port int, name string) error {
 }
 
 // Stop terminates mongod and removes its data directory.
-func (rs *ReplicaSet) Stop() {
-	rs.cmd.Process.Signal(syscall.SIGTERM)
+func (m *Mongod) Stop() {
+	m.cmd.Process.Signal(syscall.SIGTERM)
 	done := make(chan struct{})
 	go func() {
-		rs.cmd.Wait()
+		m.cmd.Wait()
 		close(done)
 	}()
 	select {
 	case <-done:
 	case <-time.After(StopTimeout):
-		rs.cmd.Process.Kill()
+		m.cmd.Process.Kill()
 		<-done
 	}
-	os.RemoveAll(rs.dir)
+	os.RemoveAll(m.dir)
+}
+
+// Reference is the single unsharded deployment that differential tests
+// compare the shim with.
+type Reference struct {
+	URI string
+	// Username and Password are the credentials for an external reference,
+	// taken from $MONGO_3S_USERNAME and $MONGO_3S_PASSWORD.
+	Username string
+	Password string
+	External bool
+	mongod   *Mongod
+}
+
+// StartReference returns the deployment named by $SHARDSHIM_TEST_REFERENCE_URI
+// or a freshly started local standalone mongod. It fails if external shards
+// are configured ($SHARDSHIM_TEST_SHARD_URIS) without an external reference.
+func StartReference() (*Reference, error) {
+	if uri := os.Getenv(EnvReferenceURI); uri != "" {
+		return &Reference{URI: uri, External: true,
+			Username: os.Getenv("MONGO_3S_USERNAME"), Password: os.Getenv("MONGO_3S_PASSWORD")}, nil
+	}
+	if os.Getenv(EnvShardURIs) != "" {
+		return nil, fmt.Errorf("%s is set but %s is not: external shards must be compared with an external "+
+			"reference deployment of the same database type", EnvShardURIs, EnvReferenceURI)
+	}
+	path, err := MongodPath()
+	if err != nil {
+		return nil, err
+	}
+	m, err := StartStandalone(path, "shimref")
+	if err != nil {
+		return nil, err
+	}
+	return &Reference{URI: m.URI, mongod: m}, nil
+}
+
+// Stop terminates a local reference mongod and removes its data.
+func (r *Reference) Stop() {
+	if r.mongod != nil {
+		r.mongod.Stop()
+	}
+}
+
+// ClientOptions returns driver options for connecting to the reference.
+func (r *Reference) ClientOptions() *options.ClientOptions {
+	o := options.Client().ApplyURI(r.URI)
+	if r.Username != "" {
+		o.SetAuth(options.Credential{Username: r.Username, Password: r.Password})
+	}
+	return o
 }
 
 // FreePort returns a TCP port that was free a moment ago.

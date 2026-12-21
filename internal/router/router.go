@@ -180,6 +180,10 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 		}
 	}
 
+	// Every command handled here (anything not rejected with CommandNotFound
+	// or CommandNotSupported) must be covered by the differential tests in
+	// test/differential and listed in their coveredCommands; new options and
+	// operators of a handled command need differential cases too.
 	switch name {
 	case "hello", "isMaster", "ismaster":
 		return r.hello(name, cmd, req), nil
