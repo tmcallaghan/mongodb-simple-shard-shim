@@ -337,8 +337,11 @@ doesn't have the shard key as its prefix.
 ## Using Amazon DocumentDB as the clusters
 
 Each DocumentDB cluster is one shard. Use the **cluster endpoint** with
-`replicaSet=rs0` and **`retryWrites=false`**, because DocumentDB doesn't
-support retryable writes:
+`replicaSet=rs0` and **`retryWrites=false`**. DocumentDB supports retryable
+writes, but they cost performance, so turning them off is the recommended
+setting. Either way, the shim forwards each write to a cluster at most once
+(see [Sessions, transactions and retryable
+writes](#sessions-transactions-and-retryable-writes)). For example:
 
 ```
 mongodb://my-cluster.cluster-xxxx.us-east-1.docdb.amazonaws.com:27017/?replicaSet=rs0&readPreference=primary&retryWrites=false
