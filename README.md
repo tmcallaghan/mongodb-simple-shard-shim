@@ -366,6 +366,7 @@ If TLS is enabled on the cluster (the default), add
 make mongod     # downloads MongoDB 8.0 server binaries to ~/.local/mongodb (checksum verified)
 make cover      # all tests, module-wide coverage, fails below 100%
 make test-race  # all tests with the race detector
+make test-differential  # only the differential tests (shim vs. an unsharded MongoDB), verbose
 make bench      # Go micro-benchmarks for hashing and routing
 ```
 
@@ -388,6 +389,9 @@ The suite has **100% statement coverage** of every package, measured with
   upsert indexes, shard-key immutability, rejections, cursor limits, batches
   over 16 MiB, unacknowledged writes, the legacy handshake, concurrency, and
   context deadlines.
+- **Differential tests** (`test/differential`) run every supported operation
+  both through the shim and against a single unsharded MongoDB, and compare
+  the results (see below).
 
 To run the same suites against existing clusters, for example DocumentDB,
 instead of local mongods:
@@ -400,6 +404,129 @@ go test ./test/e2e ./internal/backend
 
 Tests that need server features DocumentDB lacks, or that rewrite topology
 markers, skip themselves on external clusters.
+
+### Differential tests
+
+`test/differential` checks that the shim behaves exactly like one unsharded
+MongoDB. Each test runs the same steps on two deployments:
+
+- **the shim**, in process, routing to 3 clusters (local single-node replica
+  sets, or the clusters in `SHARDSHIM_TEST_SHARD_URIS`);
+- **the reference**, a single unsharded deployment: a local **standalone
+  `mongod`** (not a replica set) reached with a **direct connection**, or the
+  deployment in `SHARDSHIM_TEST_REFERENCE_URI`.
+
+After every step the harness checks three things:
+
+1. **The replies are identical.** Fields that describe one particular server
+   (`$clusterTime`, `operationTime`, `electionId`, `opTime`, …) are removed
+   first, and the top-level fields are compared regardless of their order.
+   Types count: `int32(1)` and `int64(1)` differ. A `find` must return its
+   whole result in the shim's first batch, and that result must equal the
+   reference's complete cursor. Results are compared in order when the
+   command sorts, and as multisets otherwise.
+2. **The data is identical.** The complete contents of every test
+   collection, read directly from the 3 clusters and combined, must equal
+   the reference's, including field order and BSON types.
+3. **Every document is on the right cluster.** Documents of sharded
+   collections must be on the cluster that owns their shard key, and
+   unsharded documents on cluster 1.
+
+Every step also declares its expected outcome: success, an error code, a
+number of write errors, or a number of returned documents. Two identical
+failures caused by a broken test therefore can't pass as parity.
+
+The suites cover every command the shim handles:
+
+- the handshake commands (`hello`, `isMaster`, `ping`, `buildInfo`,
+  `whatsmyuri`, `endSessions`);
+- `insert`: every shard-key type, BSON value fidelity, single- and
+  multi-cluster batches, write errors, validation, generated `_id`s, batches
+  over 16 MiB, and `w:0`;
+- `find`: shard-key equality forms; projection, sort, skip, limit,
+  batchSize, hint, min/max, returnKey, read concern and the other options;
+  relayed errors; first-batch boundaries; and arbitrary filters on
+  unsharded collections;
+- `update`: the update operators, except `$currentDate`, whose timestamps
+  differ between servers; replacements; upserts; multi-cluster batches with
+  remapped indexes; and options;
+- `delete`: on sharded and unsharded collections;
+- the driver's CRUD and `BulkWrite` APIs.
+
+Harness self-tests create divergences behind the harness's back and check
+that it reports each one, so a broken comparison can't make the suite pass
+vacuously.
+
+**Running them.** Locally, after `make mongod`:
+
+```sh
+make test-differential                                  # verbose
+go test -count=1 ./test/differential                    # quiet
+go test -count=1 -run 'TestUpdate' -v ./test/differential  # a subset
+```
+
+They also run as part of `make cover`, `make test-race` and CI. The harness
+starts 3 replica sets and 1 standalone `mongod` on random local ports, and
+removes them afterwards.
+
+Against external deployments, for example DocumentDB, set both the 3 clusters
+and a **separate** reference deployment. The reference must be of the same
+database type and must not be one of the clusters. The harness refuses to
+compare external clusters with a local `mongod`.
+
+```sh
+export SHARDSHIM_TEST_SHARD_URIS="mongodb://c1:27017/?replicaSet=rs0&retryWrites=false,mongodb://c2:...,mongodb://c3:..."
+export SHARDSHIM_TEST_REFERENCE_URI="mongodb://ref:27017/?replicaSet=rs0&retryWrites=false"
+export MONGO_3S_USERNAME=... MONGO_3S_PASSWORD=...   # used for the clusters and the reference
+go test -count=1 -v ./test/differential
+```
+
+When all the URIs are DocumentDB endpoints (`*.docdb.amazonaws.com`), the
+cases whose outcome differs on DocumentDB expect DocumentDB's outcome. The
+shim's replies and data are still compared with the reference's. These cases
+cover:
+
+- features DocumentDB doesn't support: `let`, collation, pipeline updates,
+  `hint` on deletes, `returnKey`, `allowDiskUse`, `noCursorTimeout`,
+  non-`$jsonSchema` validators, and the JavaScript, Symbol,
+  JavaScript-with-scope and DBPointer types;
+- the error codes DocumentDB uses for invalid commands;
+- the handshake fields that DocumentDB omits and the shim sends as mongos
+  does (`connectionId`, `helloOk`, `gitVersion`, `modules`, `debug`), and
+  `endSessions`, which DocumentDB rejects and the shim accepts.
+
+On 2026-12-21 the whole suite passed against DocumentDB 8.0.3 (4 clusters,
+each a single db.r8g.large instance, 3 behind the shim and 1 as the
+reference), with no differences between the shim and the reference.
+
+**Intentional differences** between the shim and a single server, which
+aren't compared:
+
+- the mongos-style handshake: `msg: "isdbgrid"`, no
+  `logicalSessionTimeoutMinutes`, and the reported `maxWireVersion` and
+  `buildInfo` version. The tests check that these are never newer than the
+  reference's;
+- values that differ between any two servers: generated `ObjectId`s, which
+  are masked, and `$currentDate` and `showRecordId`, which aren't tested;
+- `_id` uniqueness across clusters when `_id` isn't the shard key (see
+  [Indexes](#indexes)), so test data uses distinct `_id`s;
+- everything the shim rejects on purpose (see
+  [What is supported](#what-is-supported)), which `test/e2e` covers;
+- behaviour that depends on the reference being a standalone server, such as
+  write-concern tag modes, which exist only on replica sets.
+
+**When you add or extend a supported operation, you must extend the
+differential tests.** That applies to a new command, and to a new option,
+operator or filter shape for an existing command. Add cases under
+`test/differential`, and list the covering tests for each command in
+`coveredCommands` (`test/differential/coverage_test.go`).
+`TestEveryHandledCommandIsCovered` enforces the command level. It sends
+every command name the reference knows to the shim, and fails if the shim
+handles a command that has no differential coverage, or if
+`coveredCommands` names a test that doesn't exist. New options and operators
+within an existing command can't be detected automatically, so reviewers
+should check that they have differential cases (see the pull request
+checklist).
 
 ## Performance
 
@@ -505,8 +632,9 @@ internal/router      command dispatch, handshake, write splitting & reply mergin
 internal/backend     cluster connections (official Go driver), topology markers
 internal/server      TCP server, connection loop, graceful shutdown
 internal/config      JSON configuration
-internal/testutil    starts throw-away mongod replica sets for tests
+internal/testutil    starts throw-away mongod replica sets and standalones for tests
 test/e2e             end-to-end tests with a real driver
+test/differential    differential tests: shim vs. one unsharded MongoDB
 scripts/             scaling benchmark, coverage gate, mongod installer
 ```
 

@@ -2,7 +2,7 @@ GO        ?= go
 VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS   := -s -w -X main.version=$(VERSION)
 
-.PHONY: all build test test-race cover bench lint mongod scaling clean
+.PHONY: all build test test-race test-differential cover bench lint mongod scaling clean
 
 all: lint cover build
 
@@ -17,6 +17,10 @@ test:
 ## test-race: run every test with the race detector
 test-race:
 	$(GO) test -race ./...
+
+## test-differential: compare the shim with an unsharded mongod (see README, "Differential tests")
+test-differential:
+	$(GO) test -count=1 -v ./test/differential
 
 ## cover: run every test with module-wide coverage and fail below 100%
 # -count=1 disables cached test results: with -coverpkg=./... every package's

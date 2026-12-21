@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
@@ -120,5 +121,82 @@ func TestStopKillsStubbornProcess(t *testing.T) {
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Fatal("Stop did not kill the process promptly")
+	}
+}
+
+func TestStartReferenceStandalone(t *testing.T) {
+	t.Setenv(EnvShardURIs, "")
+	t.Setenv(EnvReferenceURI, "")
+	r, err := StartReference()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.External || !strings.Contains(r.URI, "directConnection=true") {
+		t.Fatalf("%+v", r)
+	}
+	client, err := mongo.Connect(r.ClientOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hello bson.M
+	if err := client.Database("admin").RunCommand(context.Background(), bson.D{{Key: "hello", Value: 1}}).Decode(&hello); err != nil {
+		t.Fatal(err)
+	}
+	if hello["isWritablePrimary"] != true {
+		t.Fatalf("not writable: %v", hello)
+	}
+	if _, ok := hello["setName"]; ok {
+		t.Fatalf("reference is a replica set member, want a standalone: %v", hello)
+	}
+	client.Disconnect(context.Background())
+	dir := r.mongod.dir
+	r.Stop()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("data directory not removed: %v", err)
+	}
+}
+
+func TestExternalReference(t *testing.T) {
+	t.Setenv(EnvReferenceURI, "mongodb://ref")
+	t.Setenv("MONGO_3S_USERNAME", "u")
+	t.Setenv("MONGO_3S_PASSWORD", "p")
+	r, err := StartReference()
+	if err != nil || !r.External || r.URI != "mongodb://ref" || r.Username != "u" || r.Password != "p" {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if o := r.ClientOptions(); o.Auth == nil || o.Auth.Username != "u" {
+		t.Fatalf("auth not applied: %+v", o.Auth)
+	}
+	r.Stop() // no local process: no-op
+
+	t.Setenv("MONGO_3S_USERNAME", "")
+	if r, _ := StartReference(); r.ClientOptions().Auth != nil {
+		t.Fatal("auth set without credentials")
+	}
+}
+
+func TestStartReferenceFailures(t *testing.T) {
+	t.Setenv(EnvReferenceURI, "")
+	t.Setenv(EnvShardURIs, "mongodb://a")
+	if _, err := StartReference(); err == nil || !strings.Contains(err.Error(), EnvReferenceURI) {
+		t.Fatalf("external shards with a local reference: %v", err)
+	}
+	t.Setenv(EnvShardURIs, "")
+	t.Setenv(EnvMongod, "")
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	if _, err := StartReference(); err == nil || !strings.Contains(err.Error(), "make mongod") {
+		t.Fatalf("no mongod: %v", err)
+	}
+	t.Setenv(EnvMongod, filepath.Join(t.TempDir(), "missing"))
+	if _, err := StartReference(); err == nil || !strings.Contains(err.Error(), "starting") {
+		t.Fatalf("missing binary: %v", err)
+	}
+	old := StartTimeout
+	StartTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { StartTimeout = old })
+	if _, err := StartStandalone(script(t, "exec sleep 30"), "ref"); err == nil ||
+		!strings.Contains(err.Error(), "standalone mongod ref did not start") {
+		t.Fatalf("never ready: %v", err)
 	}
 }
