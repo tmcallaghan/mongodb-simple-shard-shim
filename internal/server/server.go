@@ -23,8 +23,18 @@ import (
 )
 
 // codeUnsupportedOpQueryCommand is returned for OP_QUERY messages other than
-// the hello/isMaster handshake, as mongod does.
+// the connection handshake commands, as mongod does.
 const codeUnsupportedOpQueryCommand = 352
+
+// opQueryCommands are the commands accepted as legacy OP_QUERY messages on
+// <db>.$cmd. Drivers send hello/isMaster this way before they know the server
+// speaks OP_MSG. Older drivers, such as the MongoDB Java driver 3.x used by
+// YCSB 0.17.0, also send buildInfo as OP_QUERY while connecting and treat
+// the server as unusable if it fails. mongod 5.1+ rejects buildInfo over
+// OP_QUERY; MongoDB 5.0 and earlier, and Amazon DocumentDB, accept it.
+var opQueryCommands = map[string]bool{
+	"hello": true, "isMaster": true, "ismaster": true, "buildInfo": true, "buildinfo": true,
+}
 
 const ioBufferSize = 64 * 1024
 
@@ -233,12 +243,12 @@ func (s *Server) process(connID int64, remote string, m *wire.Message, log *slog
 			cmd = v.Document()
 		}
 		switch name := bsonutil.FirstKey(cmd); {
-		case coll == "$cmd" && (name == "hello" || name == "isMaster" || name == "ismaster"):
+		case coll == "$cmd" && opQueryCommands[name]:
 			reply := s.handler.Handle(s.ctx, router.Request{Command: cmd, DB: db, ConnID: connID, RemoteAddr: remote})
 			return wire.BuildReply(s.requestIDs.Add(1), m.Header.RequestID, 0, reply), true
 		default:
 			return s.queryFailure(m, codeUnsupportedOpQueryCommand,
-				"OP_QUERY is only supported for the hello/isMaster handshake; use OP_MSG for '"+name+"' on "+
+				"OP_QUERY is only supported for the connection handshake (hello, isMaster, buildInfo); use OP_MSG for '"+name+"' on "+
 					q.FullCollectionName), true
 		}
 	}
