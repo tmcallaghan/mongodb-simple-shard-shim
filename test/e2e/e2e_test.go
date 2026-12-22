@@ -82,13 +82,32 @@ func TestLegacyOpQueryHandshake(t *testing.T) {
 	if err != nil || !doc.Lookup("ismaster").Boolean() || doc.Lookup("msg").StringValue() != "isdbgrid" || !doc.Lookup("helloOk").Boolean() {
 		t.Fatalf("reply %v %v", doc, err)
 	}
+	// Legacy drivers (for example the Java driver 3.x used by YCSB 0.17.0)
+	// also send buildinfo as OP_QUERY while connecting.
+	c.Write(wire.BuildQuery(2, "admin.$cmd", bsoncore.NewDocumentBuilder().AppendInt32("buildinfo", 1).Build()))
+	if m, err = wire.ReadMessage(r); err != nil {
+		t.Fatal(err)
+	}
+	flags, doc, err := wire.ParseReply(m)
+	if err != nil || flags != 0 || m.Header.ResponseTo != 2 || doc.Lookup("version").StringValue() != router.CompatibleServerVersion ||
+		doc.Lookup("ok").Double() != 1 {
+		t.Fatalf("buildinfo reply %d %v %v", flags, doc, err)
+	}
+	// Other commands are rejected over OP_QUERY.
+	c.Write(wire.BuildQuery(3, "admin.$cmd", bsoncore.NewDocumentBuilder().AppendInt32("ping", 1).Build()))
+	if m, err = wire.ReadMessage(r); err != nil {
+		t.Fatal(err)
+	}
+	if flags, doc, err = wire.ParseReply(m); err != nil || flags&wire.ReplyFlagQueryFailure == 0 || doc.Lookup("code").Int32() != 352 {
+		t.Fatalf("ping over OP_QUERY: %d %v %v", flags, doc, err)
+	}
 	// Transactions sent over OP_MSG are rejected before reaching any shard.
 	txn := bsoncore.NewDocumentBuilder().AppendString("insert", plainColl).
 		AppendArray("documents", bsoncore.NewArrayBuilder().AppendDocument(bsoncore.NewDocumentBuilder().AppendInt32("a", 1).Build()).Build()).
 		AppendDocument("lsid", bsoncore.NewDocumentBuilder().AppendBinary("id", 4, make([]byte, 16)).Build()).
 		AppendInt64("txnNumber", 1).AppendBoolean("startTransaction", true).AppendBoolean("autocommit", false).
 		AppendString("$db", e.db).Build()
-	c.Write(wire.BuildMsg(2, 0, 0, txn))
+	c.Write(wire.BuildMsg(4, 0, 0, txn))
 	m, err = wire.ReadMessage(r)
 	if err != nil {
 		t.Fatal(err)

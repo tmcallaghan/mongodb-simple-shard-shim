@@ -188,7 +188,13 @@ default collation, and assumes binary string comparison.
 "isdbgrid"`, `maxBsonObjectSize` 16 MiB, `maxMessageSizeBytes` 48 MB,
 `maxWriteBatchSize` 100,000, `maxWireVersion` 21). Drivers therefore treat the
 shim as a router and don't try to discover replica set members. The legacy
-`OP_QUERY` handshake that drivers send first is supported. All other traffic
+`OP_QUERY` handshake that drivers send first is supported: `hello`,
+`isMaster` and `buildInfo` are accepted as `OP_QUERY` on `<db>.$cmd`. Older
+drivers, such as the MongoDB Java driver 3.x bundled with YCSB 0.17.0, send
+`buildInfo` this way while connecting, and give up on a server that rejects
+it. (mongod 5.1+ rejects it, so those drivers can't connect to current
+MongoDB servers; MongoDB 5.0 and earlier, and Amazon DocumentDB, accept it.) Every other
+`OP_QUERY` command fails with code 352. All other traffic
 uses `OP_MSG`, including document sequences, `moreToCome` (unacknowledged
 writes) and CRC-32C checksums. Wire compression is not advertised, so
 drivers don't use it. Don't enable `compressors` or `loadBalanced` in the
@@ -509,6 +515,8 @@ aren't compared:
   `logicalSessionTimeoutMinutes`, and the reported `maxWireVersion` and
   `buildInfo` version. The tests check that these are never newer than the
   reference's;
+- `buildInfo` sent as a legacy `OP_QUERY`, which the shim accepts for older
+  drivers and mongod 5.1+ rejects (see [Handshake](#handshake));
 - values that differ between any two servers: generated `ObjectId`s, which
   are masked, and `$currentDate` and `showRecordId`, which aren't tested;
 - `_id` uniqueness across clusters when `_id` isn't the shard key (see

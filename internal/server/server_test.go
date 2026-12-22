@@ -221,23 +221,36 @@ func TestLegacyOpQueryHandshake(t *testing.T) {
 	h := &echoHandler{}
 	_, addr := start(t, h, 10)
 	c := dial(t, addr)
-	for i, q := range []bsoncore.Document{
-		bsoncore.NewDocumentBuilder().AppendInt32("isMaster", 1).Build(),
-		bsoncore.NewDocumentBuilder().AppendInt32("ismaster", 1).Build(),
-		bsoncore.NewDocumentBuilder().AppendInt32("hello", 1).Build(),
-		bsoncore.NewDocumentBuilder().AppendDocument("$query", bsoncore.NewDocumentBuilder().AppendInt32("isMaster", 1).Build()).
-			AppendDocument("$readPreference", bsoncore.NewDocumentBuilder().Build()).Build(),
+	for i, tc := range []struct {
+		ns  string
+		q   bsoncore.Document
+		db  string
+		cmd string
+	}{
+		{"admin.$cmd", bsoncore.NewDocumentBuilder().AppendInt32("isMaster", 1).Build(), "admin", "isMaster"},
+		{"admin.$cmd", bsoncore.NewDocumentBuilder().AppendInt32("ismaster", 1).Build(), "admin", "ismaster"},
+		{"admin.$cmd", bsoncore.NewDocumentBuilder().AppendInt32("hello", 1).Build(), "admin", "hello"},
+		{"admin.$cmd", bsoncore.NewDocumentBuilder().AppendDocument("$query", bsoncore.NewDocumentBuilder().AppendInt32("isMaster", 1).Build()).
+			AppendDocument("$readPreference", bsoncore.NewDocumentBuilder().Build()).Build(), "admin", "isMaster"},
+		// Legacy drivers (for example the Java driver 3.x) send buildInfo
+		// as OP_QUERY while connecting.
+		{"admin.$cmd", bsoncore.NewDocumentBuilder().AppendInt32("buildinfo", 1).Build(), "admin", "buildinfo"},
+		{"app.$cmd", bsoncore.NewDocumentBuilder().AppendInt32("buildInfo", 1).Build(), "app", "buildInfo"},
+		{"admin.$cmd", bsoncore.NewDocumentBuilder().AppendDocument("$query", bsoncore.NewDocumentBuilder().AppendInt32("buildinfo", 1).Build()).
+			AppendDocument("$readPreference", bsoncore.NewDocumentBuilder().Build()).Build(), "admin", "buildinfo"},
 	} {
-		c.send(wire.BuildQuery(int32(10+i), "admin.$cmd", q))
+		c.send(wire.BuildQuery(int32(10+i), tc.ns, tc.q))
 		m := c.read()
 		flags, doc, err := wire.ParseReply(m)
 		if err != nil || m.Header.OpCode != wire.OpReply || m.Header.ResponseTo != int32(10+i) || flags != 0 {
-			t.Fatalf("reply %+v %d %v", m.Header, flags, err)
+			t.Fatalf("%s: reply %+v %d %v", tc.cmd, m.Header, flags, err)
 		}
-		if doc.Lookup("db").StringValue() != "admin" || !strings.EqualFold(doc.Lookup("cmd").StringValue(), "ismaster") &&
-			doc.Lookup("cmd").StringValue() != "hello" {
-			t.Fatalf("reply doc %v", doc)
+		if doc.Lookup("db").StringValue() != tc.db || doc.Lookup("cmd").StringValue() != tc.cmd {
+			t.Fatalf("%s: reply doc %v", tc.cmd, doc)
 		}
+	}
+	if n := len(h.requests()); n != 7 {
+		t.Fatalf("%d requests reached the handler, want 7", n)
 	}
 }
 
@@ -252,6 +265,9 @@ func TestOpQueryOtherCommandsFail(t *testing.T) {
 	}{
 		{"admin.$cmd", cmd("ping"), codeUnsupportedOpQueryCommand},
 		{"app.users", bsoncore.NewDocumentBuilder().AppendInt32("isMaster", 1).Build(), codeUnsupportedOpQueryCommand},
+		{"app.users", bsoncore.NewDocumentBuilder().AppendInt32("buildInfo", 1).Build(), codeUnsupportedOpQueryCommand},
+		{"admin.$cmd", cmd("buildINFO"), codeUnsupportedOpQueryCommand},
+		{"admin.$cmd", cmd("find"), codeUnsupportedOpQueryCommand},
 	} {
 		c.send(wire.BuildQuery(3, tc.ns, tc.q))
 		flags, doc, err := wire.ParseReply(c.read())
