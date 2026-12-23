@@ -6,7 +6,7 @@ LDFLAGS   := -s -w -X main.version=$(VERSION)
 
 all: lint cover build
 
-## build: compile bin/shardshim and bin/shimbench
+## build: compile bin/shardshim, bin/shimbench and bin/shimverify
 build:
 	$(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/ ./cmd/...
 
