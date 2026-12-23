@@ -39,7 +39,7 @@ that tracks it.
 Requirements: Go 1.25+.
 
 ```sh
-make build                                    # builds bin/shardshim and bin/shimbench
+make build                                    # builds bin/shardshim, bin/shimbench and bin/shimverify
 cp shardshim.template.json shardshim.json     # then edit clusterEndpoints / sharded-collections
 export MONGO_3S_USERNAME=myuser MONGO_3S_PASSWORD='my password'
 ./bin/shardshim -config shardshim.json
@@ -401,6 +401,11 @@ The suite has **100% statement coverage** of every package, measured with
 - **Differential tests** (`test/differential`) run every supported operation
   both through the shim and against a single unsharded MongoDB, and compare
   the results (see below).
+- **Load verification** (`cmd/shimverify`) runs a high-rate concurrent
+  workload through a deployed shim, and checks every reply and the final
+  contents of every cluster against a model and, optionally, against a
+  single unsharded reference deployment (see
+  [Load verification](#load-verification-shimverify)).
 
 To run the same suites against existing clusters, for example DocumentDB,
 instead of local mongods:
@@ -519,6 +524,10 @@ aren't compared:
   drivers and mongod 5.1+ rejects (see [Handshake](#handshake));
 - values that differ between any two servers: generated `ObjectId`s, which
   are masked, and `$currentDate` and `showRecordId`, which aren't tested;
+- top-level `find` reply fields besides `cursor` and `ok`: the shim builds
+  its `find` replies itself, so it doesn't relay, for example, the
+  `waitedMS` field that DocumentDB adds (`shimverify` ignores `waitedMS` when
+  it compares replies);
 - `_id` uniqueness across clusters when `_id` isn't the shard key (see
   [Indexes](#indexes)), so test data uses distinct `_id`s;
 - everything the shim rejects on purpose (see
@@ -538,6 +547,120 @@ handles a command that has no differential coverage, or if
 within an existing command can't be detected automatically, so reviewers
 should check that they have differential cases (see the pull request
 checklist).
+
+### Load verification (shimverify)
+
+The differential tests compare the shim with a single server one step at a
+time. `shimverify` asks the same question under load: with many concurrent
+clients at a high operation rate, is the outcome through the shim, with the
+documents spread over several clusters, exactly the outcome on one unsharded
+deployment?
+
+It runs a seeded mix of every operation the shim routes:
+
+- point `find`s, some with a projection;
+- single inserts, which fail with a duplicate key error if the document
+  exists;
+- unordered insert batches spanning clusters, and ordered insert batches on
+  one cluster;
+- `$set`/`$inc` updates and replacement upserts;
+- deletes;
+- unordered update batches (mixing updates and upserts) and delete batches
+  spanning clusters;
+- concurrent `$inc`s of a few shared "hot" documents.
+
+Shard-key values alternate between int64 and string, and filters use the
+value itself, `$eq`, or a numerically equal int32 or double.
+
+Three independent checks run:
+
+1. **Every reply has the expected outcome.** An in-memory model of every
+   document predicts each reply: `n`, `nModified`, the upserted `_id`s and
+   their indexes, the indexes of duplicate-key write errors, and the exact
+   document a `find` returns (every field, value and BSON type).
+2. **The shim's replies equal the reference's** (with `-reference`).
+   - `-mode lockstep` (the default) sends every command to the shim and to the
+     reference concurrently, and compares the two normalized replies byte for
+     byte, as the differential tests do. The rate is then limited by the
+     reference.
+   - `-mode sequential` first runs the workload on the shim at its full rate,
+     then runs the identical workload on the reference: the same commands,
+     the same number per worker. This mode is meant for measuring a
+     multi-cluster deployment beyond what one cluster can sustain.
+3. **The final contents are correct.** The collection is read directly from
+   every cluster and from the reference. Every document must:
+   - be on the cluster that owns its shard key;
+   - exist exactly once if, and only if, the model expects it;
+   - have exactly the model's fields and values;
+   - be byte-for-byte identical to the reference's copy, field order
+     included.
+
+The outcome is deterministic although the workers run concurrently. Every
+worker owns a disjoint set of keys and draws its operations from its own
+seeded random generator, so the final state of a document depends only on
+that worker's sequence of operations. The hot documents are the exception:
+all workers increment them concurrently, and their final counters are sums,
+which don't depend on the order.
+
+Before the workload starts, a **preflight probe** inserts a few documents
+through the shim and checks on which clusters they land. The run stops with
+an explanation if `-clusters` doesn't list exactly the shim's clusters in the
+shim's order, or if the shim doesn't shard the collection on `-key`.
+
+The first failure stops the workload, and up to `-max-failures` failures are
+reported with the command and the replies involved. A Ctrl-C ends the mixed
+workload early. What ran is still verified. In sequential mode the reference
+replays exactly the operations the shim ran. A second Ctrl-C terminates the
+process. The exit code is 0 if everything matched, 1 on a mismatch or an
+error, and 2 for invalid flags.
+
+Its own tests (`cmd/shimverify`) check that each kind of divergence is
+detected. They inject faults into the shim's replies (a lost update, a wrong
+`find` result, an extra reply field, errors), and change documents directly
+on the clusters and the reference before the verification: misplaced,
+duplicated, missing, unexpected and resurrected documents, changed fields,
+reordered fields and changed counters.
+
+**Running it.** Configure the shim with the test collection, by default
+`shimverify.users`, sharded on `userId`:
+
+```json
+"sharded-collections": [ { "collectionNamespace": "shimverify.users", "shardKey": "userId" } ]
+```
+
+Then point `shimverify` at the shim, at the shim's clusters (in the same
+order as `clusterEndpoints`), and at a **separate** reference deployment of
+the same database type. For DocumentDB, this is a fourth cluster:
+
+```sh
+export MONGO_3S_USERNAME=... MONGO_3S_PASSWORD=...   # for the direct connections to the clusters and the reference
+make build
+./bin/shimverify -shim mongodb://127.0.0.1:27017/ \
+  -clusters "mongodb://c1:27017/?replicaSet=rs0&retryWrites=false,mongodb://c2:...,mongodb://c3:..." \
+  -reference "mongodb://ref:27017/?replicaSet=rs0&retryWrites=false" \
+  -mode sequential -workers 256 -keys 1000000 -batch 20 -docsize 1000 -duration 5m
+```
+
+**`shimverify` drops `-db.-coll` on every cluster and on the reference**
+before it starts. Without `-reference` it runs checks 1 and 3 against the
+model only. `-json` prints the result, including per-phase throughput and
+latency percentiles for each target. Its main flags:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-mode` | `lockstep` | `lockstep` or `sequential`, see above |
+| `-workers` | `32` | concurrent workers |
+| `-keys` | `100000` | documents the workers own, split between them |
+| `-preload` | `0.5` | fraction of the keys inserted before the mixed workload |
+| `-duration` / `-ops` | `30s` / `0` | run for a duration, or exactly `-ops` operations in total |
+| `-batch` | `10` | documents or statements per batch operation |
+| `-docsize` | `200` | approximate document size in bytes |
+| `-hot` | `16` | hot documents that all workers increment |
+| `-mix` | see `-help` | operation weights, for example `find=50,update=50` |
+| `-seed` | `1` | seed of the workload; the same seed gives the same operations |
+
+`shimverify` holds 40 to 60 bytes per key in memory, so 10 million keys need
+about 400 to 600 MB.
 
 ## Performance
 
@@ -637,6 +760,7 @@ All of these are small next to network round-trips.
 ```
 cmd/shardshim        the router binary
 cmd/shimbench        load generator used for the performance tests
+cmd/shimverify       load verification: concurrent workload checked against a model and a reference
 internal/wire        OP_MSG / OP_QUERY / OP_REPLY framing
 internal/shardkey    canonicalization, hashing, filter/update rules
 internal/router      command dispatch, handshake, write splitting & reply merging
