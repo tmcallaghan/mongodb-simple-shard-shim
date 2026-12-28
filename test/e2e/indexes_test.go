@@ -394,6 +394,27 @@ func TestListIndexesRejections(t *testing.T) {
 	}
 	requireCode(t, e.client.Database(router.ReservedDatabase).RunCommand(bg, bson.D{{Key: "listIndexes", Value: "topology"}}).Err(),
 		mongoerr.CodeInvalidNamespace, "reserved")
+	// A collection UUID, which MongoDB accepts instead of a name, is rejected:
+	// cluster 1 would list only its own indexes of the sharded collection.
+	// DocumentDB doesn't report UUIDs, so a made-up one stands in there.
+	uuid := bson.Binary{Subtype: 4, Data: make([]byte, 16)}
+	if !documentDB {
+		var info struct {
+			Info struct {
+				UUID bson.Binary `bson:"uuid"`
+			} `bson:"info"`
+		}
+		cur, err := e.direct[0].Database(e.db).ListCollections(bg, bson.D{{Key: "name", Value: usersColl}})
+		if err != nil || !cur.Next(bg) || cur.Decode(&info) != nil || info.Info.UUID.Subtype != 4 {
+			t.Fatalf("cluster 1's UUID of %s: %v", usersColl, err)
+		}
+		cur.Close(bg)
+		uuid = info.Info.UUID
+		if err := e.direct[0].Database(e.db).RunCommand(bg, bson.D{{Key: "listIndexes", Value: uuid}}).Err(); err != nil {
+			t.Fatalf("cluster 1 rejects listIndexes by UUID, so this check proves nothing: %v", err)
+		}
+	}
+	requireCode(t, run(bson.D{{Key: "listIndexes", Value: uuid}}), mongoerr.CodeNotImplemented, "listIndexes by collection UUID")
 	// Errors that both servers report come from cluster 1, unchanged.
 	err := run(bson.D{{Key: "listIndexes", Value: usersColl}, {Key: "cursor", Value: bson.D{{Key: "batchSize", Value: -1}}}})
 	requireCode(t, err, mongoerr.CodeBadValue)

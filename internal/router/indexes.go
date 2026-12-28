@@ -41,6 +41,9 @@ var indexStatsRules = map[string]statsRule{
 // indexStatsRule returns the rule for the $indexStats field at path.
 func indexStatsRule(path string) statsRule { return indexStatsRules[path] }
 
+// uuidSubtype is the BSON binary subtype of UUIDs.
+const uuidSubtype = 0x04
+
 // maxViewDepth is the longest chain of views on views that MongoDB allows.
 const maxViewDepth = 20
 
@@ -65,9 +68,21 @@ func (r *Router) listIndexes(ctx context.Context, db string, cmd bsoncore.Docume
 	if err != nil {
 		return nil, err
 	}
+	first := bsonutil.Elements(cmd)[0].Value()
+	if first.Type == bsoncore.TypeBinary {
+		if subtype, _ := first.Binary(); subtype == uuidSubtype {
+			// MongoDB accepts a collection UUID here. UUIDs are per cluster and
+			// the shim cannot tell which namespace one names, so forwarding it
+			// to the first shard could silently list a sharded collection's
+			// indexes on that shard only.
+			return nil, mongoerr.Unsupported(mongoerr.CodeNotImplemented, 0,
+				"listIndexes by collection UUID, because the shim cannot tell which collection a UUID names "+
+					"and whether it is sharded; name the collection instead")
+		}
+	}
 	ctx, cancel := r.backendContext(ctx)
 	defer cancel()
-	coll, isString := bsonutil.Elements(cmd)[0].Value().StringValueOK()
+	coll, isString := first.StringValueOK()
 	ns := db + "." + coll
 	if _, sharded := r.opts.ShardKeys[ns]; !isString || !sharded {
 		return r.listIndexesUnsharded(ctx, db, cmd, rp)

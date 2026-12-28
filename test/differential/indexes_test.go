@@ -33,6 +33,13 @@ var differentialIndexes = []mongo.IndexModel{
 	{Keys: d{e("h", 1)}, Options: options.Index().SetHidden(true)},
 }
 
+// ttlSafeDate (2100-01-01) is the base of the seeded ts values. ts has a
+// TTL index, and every server's TTL monitor deletes expired documents in
+// its own background pass, so documents dated in the past would vanish at
+// different times on the clusters and the reference. A fixed date keeps the
+// documents identical on both and the results deterministic.
+const ttlSafeDate = 4102444800000
+
 // seedIndexes inserts users on every cluster and creates every index kind
 // on the reference and every cluster.
 func (h *harness) seedIndexes(t *testing.T) {
@@ -40,7 +47,7 @@ func (h *harness) seedIndexes(t *testing.T) {
 	for c := range numShards {
 		for i, k := range keysOn(t, c, 3, 1) {
 			users = append(users, d{e("_id", k), e("userId", k), e("email", fmt.Sprintf("u%d", k)), e("status", "a"),
-				e("ts", bson.DateTime(1798000000000+k)), e("bio", fmt.Sprintf("bio %d", i)), e("h", i)})
+				e("ts", bson.DateTime(ttlSafeDate+k)), e("bio", fmt.Sprintf("bio %d", i)), e("h", i)})
 		}
 	}
 	h.insert(usersColl, users...)

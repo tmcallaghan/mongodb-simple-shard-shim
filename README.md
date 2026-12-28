@@ -563,7 +563,11 @@ unchanged (for `listIndexes` including DocumentDB's `waitedMS` and its
 cursor `ns`). As for `find`, the result must fit in the first batch: if
 cluster 1 keeps a cursor open, because `cursor.batchSize` is smaller than
 the number of indexes, the shim kills that cursor and fails with
-`NotImplemented`. `listIndexes` on a view fails with the server's error
+`NotImplemented`. `listIndexes` given a collection UUID instead of a name
+(MongoDB accepts `{listIndexes: <UUID>}`) is rejected with `NotImplemented`:
+UUIDs are per cluster, so the shim can't tell which collection one names,
+and cluster 1 alone would list only its own indexes of a sharded collection.
+`listIndexes` on a view fails with the server's error
 (166), and `$indexStats` on a view returns the statistics of the view's
 source collection, as on one server (both servers reject it on a view with
 a non-empty pipeline). But on a view whose source collection is sharded,
@@ -711,7 +715,7 @@ cluster name prepended where several clusters are involved.
 |---|---|---|
 | 59 | CommandNotFound | Command not implemented by the shim |
 | 115 | CommandNotSupported | index commands, cursors, transactions, authentication |
-| 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates, rejected aggregation stages, stages after `$collStats` or `$indexStats` on sharded collections, `$indexStats` on a view of a sharded collection, a `cursor.batchSize` of `listIndexes` or `$indexStats` on a sharded collection that the servers treat differently, `explain`, database-level aggregations, `dbStats` scales that are fractional decimals or 2<sup>63</sup> or more, `collStats` scales that are fractional decimals or above 2<sup>31</sup>−1, and `$collStats` scales that are decimals or above 2<sup>31</sup>−1 |
+| 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates, rejected aggregation stages, stages after `$collStats` or `$indexStats` on sharded collections, `$indexStats` on a view of a sharded collection, a `cursor.batchSize` of `listIndexes` or `$indexStats` on a sharded collection that the servers treat differently, `listIndexes` by collection UUID, `explain`, database-level aggregations, `dbStats` scales that are fractional decimals or 2<sup>63</sup> or more, `collStats` scales that are fractional decimals or above 2<sup>31</sup>−1, and `$collStats` scales that are decimals or above 2<sup>31</sup>−1 |
 | 61 | ShardKeyNotFound | A filter without shard-key equality, an aggregation on a sharded collection that doesn't start with a shard-key `$match`, or a document without the shard key |
 | 66 | ImmutableField | An update would change or remove the shard key |
 | 2 | BadValue | Unsupported shard-key value type, or a document that contains the shard-key field more than once |

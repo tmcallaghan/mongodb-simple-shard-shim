@@ -406,6 +406,28 @@ func TestListIndexesOpenCursor(t *testing.T) {
 	}
 }
 
+// TestListIndexesByUUID checks that a collection UUID, which MongoDB
+// accepts in place of a name, is rejected: the shim cannot tell which
+// collection it names, and forwarding it to the first shard could list
+// only that shard's indexes of a sharded collection.
+func TestListIndexesByUUID(t *testing.T) {
+	h := newHarness(t)
+	uuid := bson.Binary{Subtype: 4, Data: make([]byte, 16)}
+	r := h.do(bson.D{{Key: "listIndexes", Value: uuid}})
+	if errCode(r) != mongoerr.CodeNotImplemented || !strings.Contains(errMsg(r), "listIndexes by collection UUID") {
+		t.Fatalf("UUID: %v", bson.Raw(r))
+	}
+	if n := h.totalCalls(); n != 0 {
+		t.Fatalf("a listIndexes by UUID reached the shards (%d calls)", n)
+	}
+	// Other binary values are not collection UUIDs: the first shard rejects them.
+	replies(h, mongoList(idIndex), mongoList(idIndex), mongoList(idIndex))
+	h.do(bson.D{{Key: "listIndexes", Value: bson.Binary{Subtype: 0, Data: []byte("x")}}})
+	if n := len(h.shards[0].calls()); n != 1 {
+		t.Fatalf("a non-UUID binary did not reach the first shard (%d calls)", n)
+	}
+}
+
 func TestListIndexesErrors(t *testing.T) {
 	h := newHarness(t)
 	ok := mongoList(idIndex)
