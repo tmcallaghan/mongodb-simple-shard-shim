@@ -31,6 +31,8 @@ var coveredCommands = map[string][]string{
 	"update": {"TestUpdateOperators", "TestUpdateReplacement", "TestUpdateUpserts", "TestUpdateBatches",
 		"TestUpdateOptions", "TestUpdateUnsharded", "TestUpdateDriverAPI", "TestBulkWrite", "TestDuplicatedFields"},
 	"delete":      {"TestDeleteSharded", "TestDeleteUnsharded", "TestDeleteDriverAPI", "TestBulkWrite", "TestDuplicatedFields"},
+	"dbStats":     {"TestDBStats", "TestDBStatsUnshardedDatabase"},
+	"dbstats":     {"TestDBStats", "TestDBStatsUnshardedDatabase"},
 	"hello":       {"TestHello"},
 	"isMaster":    {"TestHello"},
 	"ismaster":    {"TestHello"},
