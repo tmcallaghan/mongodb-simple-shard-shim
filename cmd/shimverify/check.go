@@ -70,9 +70,10 @@ func checkWrite(r bson.Raw, want writeWant) string {
 	return strings.Join(p, "; ")
 }
 
-// checkFind checks a find reply for key k, whose expected version is v (0:
-// absent) and counter n. With proj, the find projected v and n.
-func (s *session) checkFind(r bson.Raw, k int, v, n int64, proj bool) string {
+// checkFind checks the reply of a find or aggregate (what) for key k, whose
+// expected version is v (0: absent) and counter n. With proj, the command
+// projected v and n.
+func (s *session) checkFind(r bson.Raw, what string, k int, v, n int64, proj bool) string {
 	cursor, _ := r.Lookup("cursor").DocumentOK()
 	id, idOK := cursor.Lookup("id").Int64OK()
 	batch := docs(cursor.Lookup("firstBatch"))
@@ -87,7 +88,7 @@ func (s *session) checkFind(r bson.Raw, k int, v, n int64, proj bool) string {
 	case !idOK || id != 0:
 		return "the reply has no exhausted cursor (cursor.id 0)"
 	case len(batch) != want:
-		return fmt.Sprintf("the find returned %d documents, want %d", len(batch), want)
+		return fmt.Sprintf("the %s returned %d documents, want %d", what, len(batch), want)
 	case want == 0:
 		return ""
 	}

@@ -153,7 +153,6 @@ func TestRejectedCommands(t *testing.T) {
 		issue int
 		msg   string
 	}{
-		"aggregate":     {mongoerr.CodeCommandNotSupported, mongoerr.IssueAggregateMatch, "aggregate"},
 		"createIndexes": {mongoerr.CodeCommandNotSupported, mongoerr.IssueIndexes, "indexes (createIndexes)"},
 		"dropIndexes":   {mongoerr.CodeCommandNotSupported, mongoerr.IssueIndexes, "indexes (dropIndexes)"},
 		"getMore":       {mongoerr.CodeCommandNotSupported, mongoerr.IssueCursors, "cursors (getMore)"},
@@ -163,7 +162,7 @@ func TestRejectedCommands(t *testing.T) {
 		"authenticate":  {mongoerr.CodeCommandNotSupported, mongoerr.IssueAuth, "authentication"},
 		"logout":        {mongoerr.CodeCommandNotSupported, mongoerr.IssueAuth, "authentication"},
 		"count":         {mongoerr.CodeCommandNotFound, 0, "no such command: 'count'"},
-		"findAndModify": {mongoerr.CodeCommandNotFound, 0, "supports: find, insert"},
+		"findAndModify": {mongoerr.CodeCommandNotFound, 0, "supports: find, aggregate, insert"},
 	}
 	for name, c := range cases {
 		r := h.do(bson.D{{Key: name, Value: "users"}})
@@ -180,7 +179,7 @@ func TestRejectedCommands(t *testing.T) {
 func TestReservedAndCaseVariantDatabases(t *testing.T) {
 	h := newHarness(t)
 	for _, db := range []string{ReservedDatabase, "ShardShim_Meta"} {
-		for _, name := range []string{"find", "insert", "update", "delete"} {
+		for _, name := range []string{"find", "aggregate", "insert", "update", "delete"} {
 			cmd := mustDoc(bson.D{{Key: name, Value: "topology"}, {Key: "$db", Value: db}})
 			r := h.r.Handle(context.Background(), Request{Command: cmd})
 			if errCode(r) != mongoerr.CodeInvalidNamespace || !strings.Contains(errMsg(r), "reserved") {
@@ -188,11 +187,16 @@ func TestReservedAndCaseVariantDatabases(t *testing.T) {
 			}
 		}
 	}
-	r := h.r.Handle(context.Background(), Request{Command: mustDoc(bson.D{{Key: "find", Value: "users"}, {Key: "$db", Value: "App"}})})
-	if errCode(r) != mongoerr.CodeInvalidNamespace || !strings.Contains(errMsg(r), `"App" differs only in case from "app"`) {
-		t.Errorf("case variant: %v", r)
+	for _, name := range []string{"find", "aggregate"} {
+		r := h.r.Handle(context.Background(), Request{Command: mustDoc(bson.D{{Key: name, Value: "users"}, {Key: "$db", Value: "App"}})})
+		if errCode(r) != mongoerr.CodeInvalidNamespace || !strings.Contains(errMsg(r), `"App" differs only in case from "app"`) {
+			t.Errorf("%s on a case variant: %v", name, r)
+		}
 	}
-	r = h.r.Handle(context.Background(), Request{Command: mustDoc(bson.D{{Key: "find", Value: "users"}, {Key: "$db", Value: "other"}})})
+	if n := len(h.shards[0].calls()) + len(h.shards[1].calls()) + len(h.shards[2].calls()); n != 0 {
+		t.Fatalf("rejected commands reached the shards (%d calls)", n)
+	}
+	r := h.r.Handle(context.Background(), Request{Command: mustDoc(bson.D{{Key: "find", Value: "users"}, {Key: "$db", Value: "other"}})})
 	if !bsonutil.IsOK(r) {
 		t.Errorf("unrelated database: %v", r)
 	}

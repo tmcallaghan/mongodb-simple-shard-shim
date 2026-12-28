@@ -125,6 +125,19 @@ func ShardFor(canonical []byte, n int) int {
 // {field: {$eq: v}}. ns is used in error messages. It returns the canonical
 // value bytes.
 func Equality(filter bsoncore.Document, ns, field string) ([]byte, *mongoerr.Error) {
+	return equality(filter, ns, field, "filters", mongoerr.IssueFindAnd)
+}
+
+// MatchEquality is Equality for the $match stage that starts an aggregation
+// pipeline. Only its error messages differ.
+func MatchEquality(match bsoncore.Document, ns, field string) ([]byte, *mongoerr.Error) {
+	return equality(match, ns, field, "leading $match stages of aggregations", mongoerr.IssueAggregateAnd)
+}
+
+// equality implements Equality and MatchEquality. what names the filters
+// in error messages, and andIssue is the issue that tracks support for
+// additional predicates.
+func equality(filter bsoncore.Document, ns, field, what string, andIssue int) ([]byte, *mongoerr.Error) {
 	elems := bsonutil.Elements(filter)
 	hasKey := false
 	var extra []string
@@ -137,16 +150,16 @@ func Equality(filter bsoncore.Document, ns, field string) ([]byte, *mongoerr.Err
 	}
 	if !hasKey {
 		return nil, mongoerr.New(mongoerr.CodeShardKeyNotFound,
-			"filters on sharded collection %s must contain an exact equality match on the shard key %q, "+
+			"%s on sharded collection %s must contain an exact equality match on the shard key %q, "+
 				"e.g. {%s: <value>} or {%s: {$eq: <value>}}; without it the operation is ambiguous and would "+
 				"have to be sent to every shard, which shardshim v1 does not do (filter: %s)",
-			ns, field, field, field, describe(filter))
+			what, ns, field, field, field, describe(filter))
 	}
 	if len(extra) > 0 {
-		return nil, mongoerr.Unsupported(mongoerr.CodeNotImplemented, mongoerr.IssueFindAnd,
-			"filters on sharded collection %s that contain anything besides an exact equality match on the "+
+		return nil, mongoerr.Unsupported(mongoerr.CodeNotImplemented, andIssue,
+			"%s on sharded collection %s that contain anything besides an exact equality match on the "+
 				"shard key %q; found additional predicates on [%s] (filter: %s)",
-			ns, field, strings.Join(extra, ", "), describe(filter))
+			what, ns, field, strings.Join(extra, ", "), describe(filter))
 	}
 	v := elems[0].Value()
 	if v.Type == bsoncore.TypeEmbeddedDocument {

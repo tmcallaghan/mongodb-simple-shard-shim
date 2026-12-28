@@ -210,6 +210,7 @@ type stepOpts struct {
 	docs           int   // expected number of documents returned by a find; -1 means at least one
 	generatesIDs   bool  // the step makes a server generate ObjectId _ids
 	unacknowledged bool  // the step is a w:0 write; compare the state until it converges
+	inOrder        bool  // the results of an aggregate are compared in order
 }
 
 type stepOpt func(*stepOpts)
@@ -233,6 +234,11 @@ func generatesIDs() stepOpt { return func(o *stepOpts) { o.generatesIDs = true }
 // unacknowledged declares a w:0 write: there is no reply to compare, and the
 // collection contents are compared until they converge.
 func unacknowledged() stepOpt { return func(o *stepOpts) { o.unacknowledged = true } }
+
+// inOrder declares that the results of an aggregate are in a defined order
+// (the pipeline sorts), so they are compared in order rather than as
+// multisets. find commands are compared in order when they have a sort.
+func inOrder() stepOpt { return func(o *stepOpts) { o.inOrder = true } }
 
 // onDocumentDB replaces the expected outcome (wantError, wantWriteErrors,
 // wantDocs) with the one in opts when the deployments are DocumentDB, which
@@ -266,15 +272,15 @@ func parseOpts(opts []stepOpt) stepOpts {
 // Running steps
 
 // command runs a raw command document on both deployments and compares the
-// replies and the resulting collection contents. find commands are compared
-// by their complete result (see find).
+// replies and the resulting collection contents. find and aggregate
+// commands are compared by their complete result (see find).
 func (h *harness) command(name string, cmd bson.D, opts ...stepOpt) {
 	h.t.Helper()
 	o := parseOpts(opts)
 	if o.generatesIDs {
 		h.generated[cmd[0].Value.(string)] = true
 	}
-	if cmd[0].Key == "find" {
+	if cmd[0].Key == "find" || cmd[0].Key == "aggregate" {
 		h.find(name, cmd, o)
 		h.compareState(name, o)
 		return
@@ -339,10 +345,16 @@ func (h *harness) checkOutcome(name, side string, r result, o stepOpts) {
 	}
 }
 
-// find runs a find command through the shim, whose first batch must hold the
-// complete result (the shim does not support cursors), and on the
-// reference, where the cursor is iterated to the end. The results are
-// compared in order if the command sorts, and as multisets otherwise.
+// find runs a find or aggregate command through the shim, whose first batch
+// must hold the complete result (the shim does not support cursors), and on
+// the reference, where the cursor is iterated to the end. The results are
+// compared in order if the command sorts (a find with sort, or an aggregate
+// step declared inOrder), and as multisets otherwise.
+//
+// An aggregate is also run directly on the cluster that owns the shard key
+// of its leading $match (cluster 1 for unsharded collections), and the
+// shim's result must equal that cluster's too: the shim must return exactly
+// what the pipeline returns on the cluster that holds the data.
 func (h *harness) find(name string, cmd bson.D, o stepOpts) {
 	h.t.Helper()
 	shimRes := replyOf(h.shim.RunCommand(bg, cmd))
@@ -363,17 +375,17 @@ func (h *harness) find(name string, cmd bson.D, o stepOpts) {
 			shimDocs = append(shimDocs, v.Document())
 		}
 	}
-	var refDocs []bson.Raw
-	var refErr error
-	cur, err := h.ref.RunCommandCursor(bg, cmd)
-	if err == nil {
-		for cur.Next(bg) {
-			refDocs = append(refDocs, slices.Clone(cur.Current))
-		}
-		err = cur.Err()
-		cur.Close(bg)
+	refDocs, refErr := allOf(h.ref, cmd)
+	others := map[string]error{"reference": refErr}
+	var ownerDocs []bson.Raw
+	var ownerErr error
+	owner := ""
+	if cmd[0].Key == "aggregate" {
+		c := h.aggregateOwner(cmd)
+		owner = fmt.Sprintf("cluster %d", c+1)
+		ownerDocs, ownerErr = allOf(h.shards[c], cmd)
+		others[owner] = ownerErr
 	}
-	refErr = err
 
 	if o.code != 0 {
 		for side, e := range map[string]error{"shim": shimRes.err, "reference": refErr} {
@@ -382,17 +394,23 @@ func (h *harness) find(name string, cmd bson.D, o stepOpts) {
 				h.t.Errorf("%s: %s: want error code %d, got %s", name, side, o.code, describeError(e))
 			}
 		}
-		refReply := errorReply(refErr)
-		if len(shimRes.doc) == 0 || len(refReply) == 0 {
-			h.t.Errorf("%s: missing error reply\n  shim:      %v\n  reference: %v", name, shimRes.err, refErr)
-		}
-		if s, r := h.normalizeReply(shimRes.doc), h.normalizeReply(refReply); s != r {
-			h.t.Errorf("%s: error replies differ\n  shim:      %s\n  reference: %s", name, s, r)
+		for side, e := range others {
+			other := errorReply(e)
+			if len(shimRes.doc) == 0 || len(other) == 0 {
+				h.t.Errorf("%s: missing error reply\n  shim:      %v\n  %-10s %v", name, shimRes.err, side+":", e)
+			}
+			if s, r := h.normalizeReply(shimRes.doc), h.normalizeReply(other); s != r {
+				h.t.Errorf("%s: error replies differ\n  shim:      %s\n  %-10s %s", name, s, side+":", r)
+			}
 		}
 		return
 	}
-	if shimRes.err != nil || refErr != nil {
-		h.t.Errorf("%s: find failed\n  shim:      %s\n  reference: %s", name, describeError(shimRes.err), describeError(refErr))
+	if shimRes.err != nil || refErr != nil || ownerErr != nil {
+		h.t.Errorf("%s: %s failed\n  shim:      %s\n  reference: %s", name, cmd[0].Key, describeError(shimRes.err),
+			describeError(refErr))
+		if ownerErr != nil {
+			h.t.Errorf("%s: %s failed on %s: %s", name, cmd[0].Key, owner, describeError(ownerErr))
+		}
 		return
 	}
 	if o.docs >= 0 && len(refDocs) != o.docs {
@@ -401,7 +419,7 @@ func (h *harness) find(name string, cmd bson.D, o stepOpts) {
 	if o.docs < 0 && len(refDocs) == 0 {
 		h.t.Errorf("%s: reference returned no documents; use wantDocs(0) if that is intended", name)
 	}
-	sorted := false
+	sorted := o.inOrder
 	for _, e := range cmd {
 		if e.Key == "sort" {
 			sorted = true
@@ -409,6 +427,62 @@ func (h *harness) find(name string, cmd bson.D, o stepOpts) {
 	}
 	coll := cmd[0].Value.(string)
 	h.compareDocs(name+": results", h.texts(shimDocs, coll), h.texts(refDocs, coll), sorted)
+	if owner != "" {
+		h.compareWith(name+": results on the owning "+owner, owner, h.texts(shimDocs, coll), h.texts(ownerDocs, coll), sorted)
+	}
+}
+
+// allOf runs a cursor command on db and returns every document of the
+// cursor, iterated to the end.
+func allOf(db *mongo.Database, cmd bson.D) ([]bson.Raw, error) {
+	cur, err := db.RunCommandCursor(bg, cmd)
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(bg)
+	var docs []bson.Raw
+	for cur.Next(bg) {
+		docs = append(docs, slices.Clone(cur.Current))
+	}
+	return docs, cur.Err()
+}
+
+// aggregateOwner returns the index of the cluster that must run an
+// aggregate: the owner of the shard key value in the leading $match on a
+// sharded collection, and cluster 1 otherwise.
+func (h *harness) aggregateOwner(cmd bson.D) int {
+	h.t.Helper()
+	key, sharded := shardKeys[cmd[0].Value.(string)]
+	if !sharded {
+		return 0
+	}
+	for _, f := range cmd {
+		if f.Key != "pipeline" {
+			continue
+		}
+		stages, _ := f.Value.(bson.A)
+		if len(stages) > 0 {
+			if first, _ := stages[0].(bson.D); len(first) == 1 && first[0].Key == "$match" {
+				filter, _ := first[0].Value.(bson.D)
+				for _, c := range filter {
+					if c.Key != key {
+						continue
+					}
+					v := c.Value
+					if eq, ok := v.(bson.D); ok && len(eq) == 1 && eq[0].Key == "$eq" {
+						v = eq[0].Value
+					}
+					typ, data, err := bson.MarshalValue(v)
+					if err != nil {
+						h.t.Fatal(err)
+					}
+					return shardOfValue(h.t, bsoncore.Value{Type: bsoncore.Type(typ), Data: data})
+				}
+			}
+		}
+	}
+	h.t.Fatalf("aggregate on a sharded collection without a leading shard-key $match: %v", cmd)
+	return 0
 }
 
 // driver runs fn, a sequence of driver API calls, against both deployments
@@ -643,6 +717,13 @@ func (h *harness) texts(docs []bson.Raw, coll string) []string {
 // compareDocs compares two document lists, in order or as multisets.
 func (h *harness) compareDocs(what string, shim, ref []string, ordered bool) {
 	h.t.Helper()
+	h.compareWith(what, "reference", shim, ref, ordered)
+}
+
+// compareWith compares the shim's documents with those of another
+// deployment, named other in the report.
+func (h *harness) compareWith(what, other string, shim, ref []string, ordered bool) {
+	h.t.Helper()
 	if !ordered {
 		shim, ref = slices.Clone(shim), slices.Clone(ref)
 		slices.Sort(shim)
@@ -652,7 +733,7 @@ func (h *harness) compareDocs(what string, shim, ref []string, ordered bool) {
 		return
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s differ: shim has %d documents, reference %d", what, len(shim), len(ref))
+	fmt.Fprintf(&b, "%s differ: shim has %d documents, %s %d", what, len(shim), other, len(ref))
 	shown := 0
 	for i := 0; i < max(len(shim), len(ref)) && shown < 5; i++ {
 		var s, r string
@@ -663,7 +744,7 @@ func (h *harness) compareDocs(what string, shim, ref []string, ordered bool) {
 			r = ref[i]
 		}
 		if s != r {
-			fmt.Fprintf(&b, "\n  [%d] shim:      %s\n  [%d] reference: %s", i, truncate(s), i, truncate(r))
+			fmt.Fprintf(&b, "\n  [%d] shim:      %s\n  [%d] %-10s %s", i, truncate(s), i, other+":", truncate(r))
 			shown++
 		}
 	}

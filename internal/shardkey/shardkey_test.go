@@ -187,6 +187,52 @@ func TestEqualityDescribeTruncates(t *testing.T) {
 	}
 }
 
+// TestMatchEquality checks that the leading $match of an aggregation is held
+// to exactly the rules of find filters, and that its errors name the $match
+// stage and link the aggregation issue rather than the find issue.
+func TestMatchEquality(t *testing.T) {
+	for _, f := range []bson.D{
+		{{Key: "k", Value: 5}},
+		{{Key: "k", Value: bson.D{{Key: "$eq", Value: int64(5)}}}},
+		{{Key: "k", Value: 5.0}},
+	} {
+		c, err := MatchEquality(doc(t, f), "db.c", "k")
+		if err != nil || !bytes.Equal(c, canon(t, 5)) {
+			t.Errorf("MatchEquality(%v) = %x, %v", f, c, err)
+		}
+	}
+	missing := doc(t, bson.D{{Key: "other", Value: 1}})
+	_, err := MatchEquality(missing, "db.c", "k")
+	if err == nil || err.Code != mongoerr.CodeShardKeyNotFound ||
+		!strings.HasPrefix(err.Message, "leading $match stages of aggregations on sharded collection db.c must contain") {
+		t.Errorf("missing key: %v", err)
+	}
+	if _, ferr := Equality(missing, "db.c", "k"); ferr == nil || !strings.HasPrefix(ferr.Message, "filters on sharded collection db.c") {
+		t.Errorf("find wording changed: %v", ferr)
+	}
+	extra := doc(t, bson.D{{Key: "k", Value: 1}, {Key: "x", Value: 2}})
+	_, err = MatchEquality(extra, "db.c", "k")
+	if err == nil || err.Code != mongoerr.CodeNotImplemented || !strings.Contains(err.Message, "leading $match stages") ||
+		!strings.HasSuffix(err.Message, "issues/5)") {
+		t.Errorf("extra predicate: %v", err)
+	}
+	if _, ferr := Equality(extra, "db.c", "k"); ferr == nil || !strings.HasSuffix(ferr.Message, "issues/4)") {
+		t.Errorf("find issue changed: %v", ferr)
+	}
+	for _, f := range []bson.D{
+		{{Key: "k", Value: bson.D{{Key: "$gt", Value: 1}}}},
+		{{Key: "k", Value: bson.Null{}}},
+		{{Key: "$and", Value: bson.A{bson.D{{Key: "k", Value: 1}}}}},
+		{{Key: "$expr", Value: bson.D{{Key: "$eq", Value: bson.A{"$k", 1}}}}},
+	} {
+		_, ferr := Equality(doc(t, f), "db.c", "k")
+		_, merr := MatchEquality(doc(t, f), "db.c", "k")
+		if ferr == nil || merr == nil || ferr.Code != merr.Code {
+			t.Errorf("%v: find %v, $match %v", f, ferr, merr)
+		}
+	}
+}
+
 func TestFromDocument(t *testing.T) {
 	d := doc(t, bson.D{{Key: "_id", Value: 1}, {Key: "k", Value: "v"}})
 	c, out, err := FromDocument(d, "k")

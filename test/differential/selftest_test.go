@@ -241,3 +241,46 @@ func TestDescribe(t *testing.T) {
 		}
 	}
 }
+
+func TestHarnessComparesAggregatesWithTheOwningCluster(t *testing.T) {
+	h := newHarness(t)
+	k := keysOn(t, 1, 1, 1)[0]
+	for _, c := range []struct {
+		cmd  bson.D
+		want int
+	}{
+		{aggregate(usersColl, bson.A{matchKey(k)}), 1},
+		{aggregate(usersColl, bson.A{matchKey(d{e("$eq", int32(k))}), st("$count", "n")}), 1},
+		{aggregate(byIDColl, bson.A{st("$match", d{e("_id", "alice")})}), shardOf(t, "alice")},
+		{aggregate(plainColl, bson.A{matchKey(k)}), 0},
+		{aggregate(plainColl, bson.A{}), 0},
+	} {
+		if got := h.aggregateOwner(c.cmd); got != c.want {
+			t.Errorf("aggregateOwner(%v) = %d, want %d", c.cmd, got, c.want)
+		}
+	}
+	h.insert(usersColl, d{e("_id", 1), e("userId", k)})
+	// With the harness reading the wrong cluster as the owner, the shim's
+	// result no longer matches the "owner's", which must be reported.
+	h.shards[0], h.shards[1] = h.shards[1], h.shards[0]
+	mustCatch(t, h, "results on the owning cluster 2 differ: shim has 1 documents, cluster 2 0", func() {
+		h.command("aggregate", aggregate(usersColl, bson.A{matchKey(k)}))
+	})
+	h.shards[0], h.shards[1] = h.shards[1], h.shards[0]
+	// An error on the owning cluster alone is reported too: the hinted index
+	// exists on the reference and the real owner, but not on the cluster the
+	// harness is made to read.
+	for _, db := range []*mongo.Database{h.ref, h.shards[1]} {
+		if _, err := db.Collection(usersColl).Indexes().CreateOne(bg, mongo.IndexModel{Keys: d{e("x", 1)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.shards[0].CreateCollection(bg, usersColl); err != nil {
+		t.Fatal(err) // without a collection, a hint is not checked
+	}
+	h.shards[0], h.shards[1] = h.shards[1], h.shards[0]
+	mustCatch(t, h, "aggregate failed on cluster 2", func() {
+		h.command("hint", aggregate(usersColl, bson.A{matchKey(k)}, e("hint", "x_1")), wantDocs(1))
+	})
+	h.shards[0], h.shards[1] = h.shards[1], h.shards[0]
+}

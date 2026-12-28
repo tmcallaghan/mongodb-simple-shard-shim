@@ -23,6 +23,8 @@ import (
 var coveredCommands = map[string][]string{
 	"find": {"TestFindShardKeyEquality", "TestFindOptions", "TestFindFirstBatchBoundaries", "TestFindUnsharded",
 		"TestFindDriverAPI", "TestInsertValueFidelity"},
+	"aggregate": {"TestAggregateShardKeyEquality", "TestAggregateOptions", "TestAggregateFirstBatchBoundaries",
+		"TestAggregateUnsharded", "TestAggregateDriverAPI"},
 	"insert": {"TestInsertShardKeyTypes", "TestInsertValueFidelity", "TestInsertBatches", "TestInsertErrors",
 		"TestInsertOptions", "TestInsertGeneratedIDs", "TestInsertLargeBatches", "TestInsertDriverAPI", "TestBulkWrite"},
 	"update": {"TestUpdateOperators", "TestUpdateReplacement", "TestUpdateUpserts", "TestUpdateBatches",

@@ -112,7 +112,7 @@ type secret string
 func (secret) String() string { return "<redacted>" }
 
 // defaultMix is the default operation mix, in percent.
-const defaultMix = "find=30,update=20,replace=5,insert=5,insertMany=5,insertOrdered=5,delete=5,updateBatch=5,deleteBatch=5,incHot=10"
+const defaultMix = "find=25,aggregate=5,update=20,replace=5,insert=5,insertMany=5,insertOrdered=5,delete=5,updateBatch=5,deleteBatch=5,incHot=10"
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("shimverify", flag.ContinueOnError)
