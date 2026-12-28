@@ -187,6 +187,9 @@ func equality(filter bsoncore.Document, ns, field, what string, andIssue int) ([
 // ObjectID is generated and prepended (as mongod would do) and the rewritten
 // document is returned.
 func FromDocument(doc bsoncore.Document, field string) ([]byte, bsoncore.Document, *mongoerr.Error) {
+	if err := singleKey(doc, field); err != nil {
+		return nil, nil, err
+	}
 	v, ok := bsonutil.Lookup(doc, field)
 	if !ok {
 		if field != "_id" {
@@ -250,6 +253,9 @@ func CheckUpdate(u bsoncore.Value, field string, key []byte) *mongoerr.Error {
 }
 
 func checkReplacement(doc bsoncore.Document, field string, key []byte) *mongoerr.Error {
+	if err := singleKey(doc, field); err != nil {
+		return err
+	}
 	v, ok := bsonutil.Lookup(doc, field)
 	if !ok {
 		if field == "_id" {
@@ -264,6 +270,19 @@ func checkReplacement(doc bsoncore.Document, field string, key []byte) *mongoerr
 		return mongoerr.New(mongoerr.CodeImmutableField,
 			"replacement document changes the value of the shard key %q; updates that change the shard key "+
 				"value are not allowed (they would require moving the document to a different shard)", field)
+	}
+	return nil
+}
+
+// singleKey rejects a document that contains the shard key field more than
+// once. MongoDB stores such a document with both fields and matches the
+// first, but Amazon DocumentDB keeps only the last, so the document would
+// be stored on the cluster of the first value with the second value.
+func singleKey(doc bsoncore.Document, field string) *mongoerr.Error {
+	if n := bsonutil.Count(doc, field); n > 1 {
+		return mongoerr.New(mongoerr.CodeBadValue,
+			"document contains the shard key field %q %d times; documents in sharded collections must contain it "+
+				"exactly once, because servers disagree on which of several values counts", field, n)
 	}
 	return nil
 }

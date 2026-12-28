@@ -1,7 +1,9 @@
 package bsonutil
 
 import (
+	"fmt"
 	"math"
+	"slices"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
@@ -38,6 +40,41 @@ func TestLookup(t *testing.T) {
 	}
 	if _, ok := Lookup(doc, "missing"); ok {
 		t.Fatal("Lookup(missing) found")
+	}
+}
+
+func TestDuplicateAndCount(t *testing.T) {
+	build := func(keys ...string) bsoncore.Document {
+		b := bsoncore.NewDocumentBuilder()
+		for i, k := range keys {
+			b.AppendInt32(k, int32(i))
+		}
+		return b.Build()
+	}
+	many := make([]string, 40)
+	for i := range many {
+		many[i] = fmt.Sprintf("f%d", i)
+	}
+	for _, c := range []struct {
+		keys []string
+		dup  string
+	}{
+		{nil, ""},
+		{[]string{"a"}, ""},
+		{[]string{"a", "b", "c"}, ""},
+		{[]string{"a", "b", "a"}, "a"},
+		{[]string{"a", "b", "b", "a"}, "b"},
+		{many, ""},
+		{append(slices.Clone(many), "x", "f3", "x"), "f3"},
+	} {
+		got, ok := Duplicate(build(c.keys...))
+		if got != c.dup || ok != (c.dup != "") {
+			t.Errorf("Duplicate(%v) = %q, %v; want %q", c.keys, got, ok, c.dup)
+		}
+	}
+	doc := build("a", "b", "a", "a")
+	if Count(doc, "a") != 3 || Count(doc, "b") != 1 || Count(doc, "c") != 0 {
+		t.Errorf("Count: %d %d %d", Count(doc, "a"), Count(doc, "b"), Count(doc, "c"))
 	}
 }
 

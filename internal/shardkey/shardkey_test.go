@@ -308,6 +308,46 @@ func TestCheckUpdate(t *testing.T) {
 	}
 }
 
+// TestDuplicatedShardKey checks that documents holding the shard key more
+// than once are rejected, even when every value is the same: DocumentDB
+// keeps the last value and MongoDB matches the first.
+func TestDuplicatedShardKey(t *testing.T) {
+	key := canon(t, 5)
+	for _, d := range []bson.D{
+		{{Key: "k", Value: 5}, {Key: "k", Value: 6}},
+		{{Key: "k", Value: 5}, {Key: "a", Value: 1}, {Key: "k", Value: 5}},
+	} {
+		if _, _, err := FromDocument(doc(t, d), "k"); err == nil || err.Code != mongoerr.CodeBadValue ||
+			!strings.Contains(err.Message, `shard key field "k" 2 times`) {
+			t.Errorf("FromDocument(%v) = %v", d, err)
+		}
+		if err := CheckUpdate(value(t, d), "k", key); err == nil || err.Code != mongoerr.CodeBadValue ||
+			!strings.Contains(err.Message, "exactly once") {
+			t.Errorf("replacement %v: %v", d, err)
+		}
+	}
+	twoIDs := bson.D{{Key: "_id", Value: "a"}, {Key: "x", Value: 1}, {Key: "_id", Value: "b"}}
+	if _, _, err := FromDocument(doc(t, twoIDs), "_id"); err == nil || err.Code != mongoerr.CodeBadValue {
+		t.Errorf("two _ids: %v", err)
+	}
+	if err := CheckUpdate(value(t, twoIDs), "_id", canon(t, "a")); err == nil || err.Code != mongoerr.CodeBadValue {
+		t.Errorf("replacement with two _ids: %v", err)
+	}
+	// Other duplicated fields are data, left to the server.
+	other := bson.D{{Key: "k", Value: 5}, {Key: "a", Value: 1}, {Key: "a", Value: 2}}
+	if _, _, err := FromDocument(doc(t, other), "k"); err != nil {
+		t.Errorf("duplicated non-key field: %v", err)
+	}
+	if err := CheckUpdate(value(t, other), "k", key); err != nil {
+		t.Errorf("replacement with a duplicated non-key field: %v", err)
+	}
+	// Operator updates are checked field by field already.
+	if err := CheckUpdate(value(t, bson.D{{Key: "$set", Value: bson.D{{Key: "k", Value: 5}, {Key: "k", Value: 6}}}}), "k", key); err == nil ||
+		err.Code != mongoerr.CodeImmutableField {
+		t.Errorf("$set of the key twice: %v", err)
+	}
+}
+
 func TestCheckUpdateIDKey(t *testing.T) {
 	key := canon(t, "id1")
 	// Replacements preserve _id, so omitting it is fine.

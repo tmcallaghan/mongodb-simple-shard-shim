@@ -40,6 +40,15 @@ func parseWrite(db string, cmd bsoncore.Document, arrayField string) (*writeCmd,
 		if ov.Type != bsoncore.TypeEmbeddedDocument {
 			return nil, mongoerr.New(mongoerr.CodeTypeMismatch, "%s[%d] must be a document, got %s", arrayField, i, ov.Type)
 		}
+		// Update and delete statements are validated by their first q (or
+		// u, multi, ...), so they must not hold a second one (see
+		// checkDuplicates). Inserted documents are data, checked for a
+		// duplicated shard key by shardkey.FromDocument.
+		if arrayField != "documents" {
+			if key, dup := bsonutil.Duplicate(ov.Document()); dup {
+				return nil, duplicateError(w.name + "." + arrayField + "." + key)
+			}
+		}
 		w.ops = append(w.ops, ov.Document())
 	}
 	if len(w.ops) == 0 {

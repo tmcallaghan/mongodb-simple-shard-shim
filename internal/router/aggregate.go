@@ -67,16 +67,6 @@ func (r *Router) aggregate(ctx context.Context, db string, cmd bsoncore.Document
 	if err != nil {
 		return nil, err
 	}
-	seen := map[string]bool{}
-	for _, e := range bsonutil.Elements(cmd) {
-		// A server that took the last of two pipelines (or collations) would
-		// run something other than what was checked.
-		if seen[e.Key()] {
-			return nil, mongoerr.New(mongoerr.CodeFailedToParse,
-				"the aggregate command contains the field %q more than once", e.Key())
-		}
-		seen[e.Key()] = true
-	}
 	rp, err := readPreference(cmd)
 	if err != nil {
 		return nil, err
