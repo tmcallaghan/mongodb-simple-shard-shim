@@ -14,8 +14,8 @@ databases such as Amazon DocumentDB. Client applications connect to it
 exactly as they would connect to `mongos`. It routes `find`, `aggregate`,
 `insert`, `update` and `delete` operations to one of several **independent
 replica sets** ("clusters"), selecting the cluster by **hashing a single
-shard-key field**, and combines `dbStats`, `collStats` and `$collStats` over
-all of them.
+shard-key field**, and combines `dbStats`, `collStats`, `$collStats`,
+`listIndexes` and `$indexStats` over all of them.
 
 ```
                          ┌───────────────┐   cluster 1 (replica set) ← also holds every unsharded collection
@@ -28,8 +28,8 @@ all of them.
 The design goal is **simple and predictable**. The topology is fixed. A
 sharded collection has exactly one shard-key field. Every operation is routed
 to one cluster or, for batched writes, split across clusters; `dbStats`,
-and `collStats` and `$collStats` on sharded collections, are sent to every
-cluster and combined. Anything the
+and `collStats`, `$collStats`, `listIndexes` and `$indexStats` on sharded
+collections, are sent to every cluster and combined. Anything the
 shim cannot execute exactly is **rejected with a descriptive error** rather
 than approximated. Each error names the limitation and links to the issue
 that tracks it.
@@ -146,11 +146,12 @@ at startup.
 | `aggregate` (and so `countDocuments`) | ✅ The pipeline must **start with** `{$match: {key: v}}` or `{$match: {key: {$eq: v}}}`, exactly the `find` rule. Any later stages are fine, except those that read or write other collections. The result must fit in the first batch ([#2](../../issues/2)). See [Aggregations](#aggregations). | ✅ Any pipeline, except stages that read or write other collections. The result must fit in the first batch. |
 | `dbStats` (database statistics) | ✅ Sent to every cluster and combined into one reply, with a `shardedCollections` count. See [Database statistics](#database-statistics-dbstats). | |
 | `collStats`, `$collStats` (collection statistics) | ✅ Sent to every cluster: the reply holds the statistics of the whole collection and, under `shards`, every cluster's own. `$collStats` must be the only stage. See [Collection statistics](#collection-statistics-collstats-and-collstats). | ✅ Cluster 1's reply (`collStats` adds `sharded: false`). Any pipeline. |
+| `listIndexes`, `$indexStats` (and so the drivers' `listIndexes()` / `Indexes().List()`) | ✅ Sent to every cluster. `listIndexes` returns one specification per index, unchanged, plus every cluster's own list under `shards` and the indexes that differ between clusters in `inconsistentIndexes`; `$indexStats` returns one document per index, with every cluster's own under `shards`, and must be the only stage. See [Index lists and statistics](#index-lists-and-statistics-listindexes-and-indexstats). | ✅ Cluster 1's reply. The result must fit in the first batch. `$indexStats` on a view whose source is sharded is rejected. |
 | `hello` / `isMaster`, `ping`, `buildInfo`, `whatsmyuri`, `endSessions` | answered by the shim | |
 | Shard-key equality plus other predicates | ❌ in `find` [#4](../../issues/4), in a leading `$match` [#5](../../issues/5) | n/a |
 | `$lookup`, `$graphLookup`, `$unionWith`, `$out`, `$merge`, change streams | ❌ They read or write other collections, which may be sharded or on another cluster. | ❌ |
 | `getMore`, `killCursors` | ❌ [#2](../../issues/2) | ❌ |
-| `createIndexes`, `dropIndexes` | ❌ [#8](../../issues/8). Create indexes directly on the clusters. | ❌ |
+| `createIndexes`, `dropIndexes` | ❌ [#8](../../issues/8). Create indexes directly on the clusters; `listIndexes` shows the indexes that differ between them. | ❌ |
 | Transactions, sessions, retryable writes | ❌ A transaction spanning clusters would need two-phase commit. | ❌ |
 | Client authentication | ❌ [#1](../../issues/1) | ❌ |
 | Anything else (`count`, `distinct`, `findAndModify`, `drop`, `listCollections`, …) | ❌ `CommandNotFound` | ❌ |
@@ -335,15 +336,18 @@ On a sharded collection, these are rejected before anything is sent:
   [#5](../../issues/5)), a non-equality operator such as `$in` or `$gte`, or
   an unsupported key type such as `null` (see [How routing works](#how-routing-works));
 - `collation`, for the reason given in [How routing works](#how-routing-works);
-- `$indexStats`, `$planCacheStats`, `$listCatalog` and
-  `$listSearchIndexes`, which would describe only one cluster's part of the
-  collection. The server already accepts them only as the first stage;
-- `$collStats` anywhere but as the only stage of the pipeline. Alone, it
-  runs on every cluster and returns the statistics of the whole collection
-  (see [Collection statistics](#collection-statistics-collstats-and-collstats)).
+- `$planCacheStats`, `$listCatalog` and `$listSearchIndexes`, which would
+  describe only one cluster's part of the collection. The server already
+  accepts them only as the first stage;
+- `$collStats` and `$indexStats` anywhere but as the only stage of the
+  pipeline. Alone, they run on every cluster and return the statistics of
+  the whole collection (see [Collection statistics](#collection-statistics-collstats-and-collstats)
+  and [Index lists and statistics](#index-lists-and-statistics-listindexes-and-indexstats)).
 
 An aggregate on an **unsharded** collection may use any pipeline, and runs on
-cluster 1, which holds the whole collection.
+cluster 1, which holds the whole collection, except `$indexStats` on a view
+whose source collection is sharded (see [Index lists and
+statistics](#index-lists-and-statistics-listindexes-and-indexstats)).
 
 On every collection, these are rejected wherever they appear, including
 inside `$facet` sub-pipelines. The error names the stage and its position,
@@ -551,6 +555,133 @@ The clusters are read at about the same time, not at one instant, and
 statistics such as cache counters and latencies change with every
 command, including the statistics commands themselves.
 
+### Index lists and statistics (listIndexes and $indexStats)
+
+On an **unsharded** collection, `listIndexes` and any pipeline that starts
+with `$indexStats` run on cluster 1, and cluster 1's reply is relayed
+unchanged (for `listIndexes` including DocumentDB's `waitedMS` and its
+cursor `ns`). As for `find`, the result must fit in the first batch: if
+cluster 1 keeps a cursor open, because `cursor.batchSize` is smaller than
+the number of indexes, the shim kills that cursor and fails with
+`NotImplemented`. `listIndexes` on a view fails with the server's error
+(166), and `$indexStats` on a view returns the statistics of the view's
+source collection, as on one server (both servers reject it on a view with
+a non-empty pipeline). But on a view whose source collection is sharded,
+directly or through other views, `$indexStats` is rejected
+(`NotImplemented`): views live on cluster 1, which holds only part of the
+collection, so the statistics would describe that part only. Run
+`$indexStats` on the collection itself. To find out, the shim looks the
+namespace up with `listCollections` on cluster 1, and then each view's
+source in turn, before it runs an `$indexStats` on an unsharded namespace
+in a database that holds sharded collections; in other databases no view
+can be defined on a sharded collection.
+
+On a **sharded** collection, both run on **every cluster in parallel**.
+Indexes are created directly on every cluster ([#8](../../issues/8)), so
+the clusters can disagree, and the reply shows where:
+
+- **`listIndexes`** replies with
+  `{cursor: {id: 0, ns, firstBatch: [...]}, shards: {<cluster>: [...]}, inconsistentIndexes: [...], ok}`.
+  - `cursor.firstBatch` holds **one entry per index name**: the entry of
+    the first cluster that has the index, **exactly as the cluster returns
+    it**, in cluster 1's order, followed by the indexes that only later
+    clusters have. Nothing is added to the entries, so the drivers'
+    `listIndexes()` / `Indexes().List()` helpers return what a single
+    server would, and tools that copy the specifications verbatim
+    (mongodump) get valid `createIndexes` input.
+  - `shards` holds every cluster's own entries, and `inconsistentIndexes`
+    names, in the same order, the indexes that a cluster lacks or lists
+    with a different entry (any difference: a field, a value, a type or
+    the field order). A cluster on which the collection doesn't exist has
+    no indexes, so then every index is inconsistent until the collection
+    and its indexes are created there. The list is empty when every
+    cluster has the same indexes. The drivers ignore these two fields;
+    `runCommand({listIndexes: ...})` shows them.
+  - The `cursor` document has the fields of the first cluster on which the
+    collection exists, in its order, with that cluster's `ns`:
+    `<db>.<collection>` on MongoDB and `<db>.$cmd.listIndexes.<collection>`
+    on DocumentDB. `id` is 0: every entry is in the first batch, whatever
+    the client's `cursor.batchSize` (a collection has at most 64 indexes).
+  - Other options (`includeIndexBuildInfo`, `includeBuildUUIDs`, `comment`,
+    `maxTimeMS`, ...) are forwarded to every cluster, and the entries keep
+    the shape the clusters give them: MongoDB returns `{spec: {...}}`
+    entries with `includeIndexBuildInfo`, which DocumentDB ignores.
+    DocumentDB's `waitedMS` has no roll-up rule and is left out.
+- **`$indexStats`** returns **one document per index name**: the
+  rolled-up fields, then `shards: {<cluster>: <that cluster's $indexStats
+  document for the index>}`, which holds only the clusters that have the
+  index. mongos returns one document per index *per shard* instead, but
+  tools such as Compass add up `accesses.ops` over every document they
+  receive, so returning the per-cluster documents next to a rolled-up one
+  would double their counts. The documents are in the order of cluster
+  1's, followed by the indexes that only later clusters have; neither
+  server returns them in a defined order. `$indexStats` must be the **only
+  stage** of the pipeline: anything after it is rejected
+  (`NotImplemented`), because the shim would have to run those stages
+  itself. An `$indexStats` elsewhere in a pipeline on a sharded collection
+  is rejected (`NotImplemented`) before anything is sent; the servers
+  accept it only as the first stage anyway. As for `$collStats`, the
+  clusters are read at about the same time, not at one instant.
+
+| `$indexStats` field | Rolled-up value |
+|---|---|
+| `name` | the index name |
+| `key`, and MongoDB's `spec` | the first cluster's that has the index, unchanged, with its types (DocumentDB's `key` values are doubles). If the clusters' indexes differ, `listIndexes` reports the index in `inconsistentIndexes` |
+| `host` | the shim's host and port |
+| `accesses.ops`, `accesses.docsRead`, `size`, `cacheStats.blksRead`, `cacheStats.blksHit`, `unusedStorageSize.unusedSizeBytes` | the sum over the clusters that report the field, with its type (int64 counters; DocumentDB's `unusedSizeBytes` is a double) |
+| `accesses.since` | the earliest `since` of the clusters |
+| `cacheStats.hitRatio` | 100 × `blksHit` / (`blksHit` + `blksRead`) of the sums, or 0, in DocumentDB's percent units |
+| `unusedStorageSize.unusedSizePercent` | 100 × `unusedSizeBytes` / `size` of the sums, or 0 |
+| a section that every cluster omits (DocumentDB's `unusedStorageSize` for text indexes) | omitted |
+| anything else (such as MongoDB's `building` while an index is built) | only in the entries |
+
+The ratios are computed exactly from the sums. DocumentDB rounds its own
+up (`hitRatio` to 4 decimals, `unusedSizePercent` to 2), so a ratio rolled
+up from a single cluster can differ from that cluster's in the last
+digits. The rolled-up fields are in the order of the cluster document with
+the most fields, as for `$collStats`.
+
+**Batch size.** On sharded collections, the shim drops `cursor.batchSize`
+from the commands it sends to the clusters, so that every cluster returns
+all of its indexes in the first batch. That is only done for the values
+that MongoDB and DocumentDB both accept: numbers that truncate to an
+integer from 0 to 2147483647, larger doubles and NaN. Values that both
+reject (negative numbers, non-numbers) are forwarded, so the clusters
+report their error. Values that they treat differently are rejected
+(`NotImplemented`): `null`, which DocumentDB rejects, int64 and decimal
+values above 2147483647, which DocumentDB wraps into an int32, and decimal
+NaN and Infinity, which DocumentDB rejects.
+
+**Clusters without the collection.** A sharded collection exists only on
+the clusters that a document was ever routed to (or where it was created).
+On a cluster without it, MongoDB's `listIndexes` fails with
+`NamespaceNotFound` (26) and DocumentDB's returns an empty list; the
+cluster's entry under `shards` is an empty array. Both servers' `$indexStats`
+return no documents. If the collection exists on no cluster, the reply is
+cluster 1's, as one server would reply: `NamespaceNotFound` from MongoDB or
+an empty list from DocumentDB for `listIndexes`, and an empty result for
+`$indexStats`.
+
+**Errors.** As for `collStats`, an error from cluster 1 (an invalid option
+or batch size, a view) is relayed unchanged, and an error from another
+cluster, or a cluster that can't be reached, fails the command with that
+cluster's error prefixed with the cluster name. The reserved
+`shardshim_meta` database, database names that differ only in case from
+one holding sharded collections, and a top-level field given twice are
+rejected before anything is sent, and so is, on sharded collections,
+`cursor.batchSize` given twice, with MongoDB's `IDLDuplicateField` error
+(DocumentDB would use one of the copies). DocumentDB also accepts
+`listindexes` in lower case; MongoDB doesn't, and neither does the shim
+(`CommandNotFound`).
+
+**Restoring the indexes.** The rolled-up specifications are the clusters'
+own, and can be passed to `createIndexes` on each cluster (the shim
+doesn't support `createIndexes`, [#8](../../issues/8)). Two DocumentDB
+limitations apply to any specification it returns, with or without the
+shim: its `createIndexes` rejects the `v` field (mongorestore drops `v`
+unless `--keepIndexVersion` is given), and it can't create a text index
+from the key it reports for one (`{_fts: "text", _ftsx: 1}`).
+
 ### Timeouts
 
 `maxTimeMS` from the client, including the one drivers derive from context
@@ -580,11 +711,11 @@ cluster name prepended where several clusters are involved.
 |---|---|---|
 | 59 | CommandNotFound | Command not implemented by the shim |
 | 115 | CommandNotSupported | index commands, cursors, transactions, authentication |
-| 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates, rejected aggregation stages, stages after `$collStats` on sharded collections, `explain`, database-level aggregations, `dbStats` scales that are fractional decimals or 2<sup>63</sup> or more, `collStats` scales that are fractional decimals or above 2<sup>31</sup>−1, and `$collStats` scales that are decimals or above 2<sup>31</sup>−1 |
+| 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates, rejected aggregation stages, stages after `$collStats` or `$indexStats` on sharded collections, `$indexStats` on a view of a sharded collection, a `cursor.batchSize` of `listIndexes` or `$indexStats` on a sharded collection that the servers treat differently, `explain`, database-level aggregations, `dbStats` scales that are fractional decimals or 2<sup>63</sup> or more, `collStats` scales that are fractional decimals or above 2<sup>31</sup>−1, and `$collStats` scales that are decimals or above 2<sup>31</sup>−1 |
 | 61 | ShardKeyNotFound | A filter without shard-key equality, an aggregation on a sharded collection that doesn't start with a shard-key `$match`, or a document without the shard key |
 | 66 | ImmutableField | An update would change or remove the shard key |
 | 2 | BadValue | Unsupported shard-key value type, or a document that contains the shard-key field more than once |
-| 40413 | IDLDuplicateField | A command, an update/delete statement or a `$collStats` specification on a sharded collection that contains a field twice, with MongoDB's error message |
+| 40413 | IDLDuplicateField | A command, an update/delete statement, a `$collStats` specification on a sharded collection, or the `cursor` of `listIndexes` or `$indexStats` on a sharded collection that contains a field twice, with MongoDB's error message |
 | 72 | InvalidOptions | `lsid` / `txnNumber`, empty or oversized batches |
 | 73 | InvalidNamespace | Access to the reserved `shardshim_meta` database, or a database name that differs only in case from one holding sharded collections |
 | 6 / 89 | HostUnreachable / NetworkTimeout | A cluster is unreachable or failing over, or `backendTimeout` expired |
@@ -621,6 +752,15 @@ sharded collection, because every query uses it. Unique indexes are only
 enforced *per cluster*. `_id` is therefore unique across clusters only when
 `_id` is the shard key, and the same is true of any other unique index that
 doesn't have the shard key as its prefix.
+
+`listIndexes` through the shim shows the indexes of a sharded collection on
+every cluster, and lists in `inconsistentIndexes` those that are missing on
+a cluster or differ between clusters (see [Index lists and
+statistics](#index-lists-and-statistics-listindexes-and-indexstats)).
+Creating an index on a cluster also creates the collection there, so
+create the indexes on every cluster up front: a cluster on which the
+collection doesn't exist yet has none of them, and the collection it
+creates on the first insert has only `_id_`.
 
 ## Using Amazon DocumentDB as the clusters
 
@@ -690,7 +830,14 @@ The suite has **100% statement coverage** of every package, measured with
   every cluster, on some, and on none, and on unsharded collections. Their
   rolled-up values are checked against the per-cluster entries by
   `internal/testutil/statscheck`, an implementation of the roll-up rules
-  that is independent of the shim's.
+  that is independent of the shim's. `listIndexes` and `$indexStats` are
+  compared in the same way with every cluster's own, for every index kind
+  (single-field, compound, unique and sparse, partial, TTL, text, hidden),
+  an index on one cluster only, collections on every cluster, on one and on
+  none, views and unsharded collections; the tests also check the drivers'
+  `Indexes().List()`, that a cursor the shim can't return is killed on the
+  cluster, and that the rolled-up specifications re-create the same indexes
+  with `createIndexes`.
 - **Differential tests** (`test/differential`) run every supported operation
   both through the shim and against a single unsharded MongoDB, and compare
   the results (see below).
@@ -792,6 +939,18 @@ The suites cover every command the shim handles:
   `indexBuilds`) and DocumentDB's per-call `lastReset`, and that every
   other value is the roll-up of the per-cluster entries under `shards`
   (`internal/testutil/statscheck`);
+- `listIndexes`: with every index kind on every cluster, the shim's reply
+  without `shards` and `inconsistentIndexes` must be the reference's
+  (DocumentDB's `waitedMS` aside), with every batch size, the options,
+  `includeIndexBuildInfo`, the drivers' `Indexes().List()` and
+  `ListSpecifications()`, missing collections, views, unsharded
+  collections and relayed errors; `inconsistentIndexes` must be empty and
+  the roll-up must follow the rules (`statscheck`);
+- `$indexStats`: the index names, `key`, `spec` and the field names and
+  types must be the reference's, and the counters the roll-up of the
+  per-cluster documents (`statscheck`), with batch sizes, missing and
+  unsharded collections, views of unsharded collections and relayed
+  errors;
 - the driver's CRUD, `Aggregate`, `CountDocuments` and `BulkWrite` APIs.
 
 Harness self-tests create divergences behind the harness's back and check
@@ -843,6 +1002,10 @@ cover:
   it ignores, the string scale it rejects with another code, its lack of
   `latencyStats` (51079), and the lower-case `collstats`, which it doesn't
   know;
+- `listIndexes` and `$indexStats`: DocumentDB's empty list for a missing
+  collection, its reply to `{listIndexes: 1}` (an empty list), the unknown
+  and duplicated fields it accepts, and its error for an invalid
+  `$indexStats` specification (37);
 - commands with duplicated fields, which DocumentDB accepts and the shim
   rejects as MongoDB does. `TestDuplicatedFields` skips itself on
   DocumentDB, and `test/e2e` checks that the shim rejects them in front of
@@ -852,8 +1015,9 @@ On 2026-12-21 the whole suite passed against DocumentDB 8.0.3 (4 clusters,
 each a single db.r8g.large instance, 3 behind the shim and 1 as the
 reference), with no differences between the shim and the reference. On
 2026-12-28 it passed again, including the aggregation tests, and later that
-day the `dbStats` tests, and then the `collStats` tests (53 tests passed,
-`TestDuplicatedFields` skipped itself), with 3 clusters behind the shim.
+day the `dbStats` tests, then the `collStats` tests (53 tests passed,
+`TestDuplicatedFields` skipped itself), and then the `listIndexes` and
+`$indexStats` tests, with 3 clusters behind the shim.
 For those runs the reference was a separately named database on the first
 cluster, not a fourth cluster.
 
@@ -878,6 +1042,10 @@ aren't compared:
   `shards` entries, which are checked against the roll-up rules instead,
   and the `sharded`, `shards`, `host` and `localTime` fields that the shim
   adds or sets (see above);
+- the `shards` and `inconsistentIndexes` fields of `listIndexes` on sharded
+  collections, DocumentDB's `waitedMS` there, and the complete first batch
+  that the shim returns whatever the batch size; `$indexStats` counters,
+  `host` and `shards` (see above);
 - `_id` uniqueness across clusters when `_id` isn't the shard key (see
   [Indexes](#indexes)), so test data uses distinct `_id`s;
 - documents that contain the shard-key field twice, which MongoDB stores and
@@ -1118,12 +1286,12 @@ cmd/shimbench        load generator used for the performance tests
 cmd/shimverify       load verification: concurrent workload checked against a model and a reference
 internal/wire        OP_MSG / OP_QUERY / OP_REPLY framing
 internal/shardkey    canonicalization, hashing, filter/update rules
-internal/router      command dispatch, handshake, write splitting & reply merging, dbStats and collStats roll-ups
+internal/router      command dispatch, handshake, write splitting & reply merging, dbStats, collStats and index roll-ups
 internal/backend     cluster connections (official Go driver), topology markers
 internal/server      TCP server, connection loop, graceful shutdown
 internal/config      JSON configuration
 internal/testutil    starts throw-away mongod replica sets and standalones for tests
-internal/testutil/statscheck  the collStats roll-up rules, implemented independently, for the tests
+internal/testutil/statscheck  the collStats, listIndexes and $indexStats roll-up rules, implemented independently, for the tests
 test/e2e             end-to-end tests with a real driver
 test/differential    differential tests: shim vs. one unsharded MongoDB
 scripts/             scaling benchmark, coverage gate, mongod installer
@@ -1140,7 +1308,6 @@ These are tracked as GitHub issues:
 - [#6](../../issues/6) Ordered batch inserts spanning clusters
 - [#7](../../issues/7) Ordered batch updates, upserts and deletes spanning clusters
 - [#8](../../issues/8) Creating and dropping indexes through the shim
-- [#18](../../issues/18) `listIndexes` and `$indexStats` on sharded collections, rolled up and per cluster
 
 ## License
 

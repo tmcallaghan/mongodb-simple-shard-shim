@@ -41,8 +41,12 @@ const (
 	unusedPercent                     // 100 * unusedBytes / storageSize of the sums
 	deadPercent                       // 100 * deadDocFragmentsCount / totalDocFragmentsCount of the sums
 	mergedHistogram                   // the latency histograms, with counts summed per bucket
-	shimHost                          // $collStats host: the shim's
+	shimHost                          // $collStats and $indexStats host: the shim's
 	shimTime                          // $collStats localTime: the shim's
+	firstValue                        // the value of the first shard that reports it
+	earliest                          // the earliest of the dates
+	blocksHitRatio                    // 100 * blksHit / (blksHit + blksRead) of the sums
+	unusedSizeRatio                   // 100 * unusedSizeBytes / size of the sums
 )
 
 // storageRules are the rules for the fields of the collStats command and
@@ -592,6 +596,23 @@ func (c *combiner) level(path string, docs []source, parent map[string]*number) 
 			b.AppendString(k, c.host)
 		case shimTime:
 			b.AppendDateTime(k, c.now)
+		case firstValue:
+			v, _ := first(docs, k)
+			b.AppendValue(k, v)
+		case earliest:
+			t, err := c.earliest(p, docs, k)
+			if err != nil {
+				return nil, err
+			}
+			b.AppendDateTime(k, t)
+		case blocksHitRatio:
+			if hits, reads := sums["blksHit"], sums["blksRead"]; hits != nil && reads != nil {
+				b.AppendDouble(k, percent(hits.float(), hits.float()+reads.float()))
+			}
+		case unusedSizeRatio:
+			if unused, size := sums["unusedSizeBytes"], parent["size"]; unused != nil && size != nil {
+				b.AppendDouble(k, percent(unused.float(), size.float()))
+			}
 		}
 	}
 	return b, nil

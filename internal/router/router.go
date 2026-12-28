@@ -182,7 +182,7 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 	}
 
 	switch name {
-	case "find", "aggregate", "insert", "update", "delete", "dbStats", "dbstats", "collStats", "collstats":
+	case "find", "aggregate", "insert", "update", "delete", "dbStats", "dbstats", "collStats", "collstats", "listIndexes":
 		if err := r.checkDatabase(db); err != nil {
 			return nil, err
 		}
@@ -221,6 +221,8 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 		return r.dbStats(ctx, db, cmd)
 	case "collStats", "collstats":
 		return r.collStats(ctx, db, cmd)
+	case "listIndexes":
+		return r.listIndexes(ctx, db, cmd)
 	case "createIndexes", "dropIndexes":
 		return nil, mongoerr.Unsupported(mongoerr.CodeCommandNotSupported, mongoerr.IssueIndexes,
 			"creating or dropping indexes (%s); create or drop the index directly on every shard for sharded "+
@@ -237,7 +239,7 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 	}
 	return nil, mongoerr.New(mongoerr.CodeCommandNotFound,
 		"no such command: '%s'. shardshim v1 supports: find, aggregate, insert, update, delete, dbStats, "+
-			"collStats, hello, isMaster, ping, buildInfo, whatsmyuri, endSessions", name)
+			"collStats, listIndexes, hello, isMaster, ping, buildInfo, whatsmyuri, endSessions", name)
 }
 
 // checkDuplicates rejects a command routed to a shard that contains a
