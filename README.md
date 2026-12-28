@@ -417,7 +417,11 @@ twice (such as two `scale`s, which DocumentDB would accept, using the last)
 are rejected before anything is sent.
 
 `dbStats` and `listCollections` run at the same time, so a collection
-created or dropped during the command may be counted inconsistently. Sharded
+created or dropped during the command may be counted inconsistently. With a
+`$readPreference` other than `primary`, the two commands may also be served
+by different members of the same cluster, at different points of
+replication, so a sharded collection created shortly before can be missing
+from one of them and `collections` can be off by one. Sharded
 collections are assumed to be ordinary collections, not views or time-series
 collections.
 
