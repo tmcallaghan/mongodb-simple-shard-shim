@@ -45,6 +45,7 @@ const (
 	CodeNetworkTimeout      int32 = 89
 	CodeCommandNotSupported int32 = 115
 	CodeNotImplemented      int32 = 238
+	CodeIDLDuplicateField   int32 = 40413
 )
 
 var codeNames = map[int32]string{
@@ -61,6 +62,7 @@ var codeNames = map[int32]string{
 	CodeNetworkTimeout:      "NetworkTimeout",
 	CodeCommandNotSupported: "CommandNotSupported",
 	CodeNotImplemented:      "NotImplemented",
+	CodeIDLDuplicateField:   "IDLDuplicateField",
 }
 
 // Error is a MongoDB command error.

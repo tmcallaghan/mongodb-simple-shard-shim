@@ -216,6 +216,22 @@ before it is interpreted. Malformed messages get a `FailedToParse` reply, or
 no reply if they set `moreToCome`, and protocol violations close only the
 offending connection.
 
+### Duplicated fields
+
+A `find`, `aggregate`, `insert`, `update` or `delete`
+command that contains a top-level field twice, such as a second `filter` or
+`updates`, is rejected, and so is an update or delete statement with a field
+twice, such as a second `q`. MongoDB rejects these too, and the shim returns
+MongoDB's exact error (`IDLDuplicateField`, 40413). Amazon DocumentDB accepts
+them and uses the last copy of the field, or for a second operations array
+runs both. The shim checks the first copy, so without this rule a command
+could run with a filter or statements that were never checked
+([#15](../../issues/15)). For the same reason, a document inserted into a
+sharded collection, or a replacement document, must contain the shard-key
+field exactly once. MongoDB stores both fields and matches the first value,
+but DocumentDB keeps only the last, so the document would land on the wrong
+cluster. Duplicated fields other than the shard key are left to the server.
+
 ### Sessions, transactions and retryable writes
 
 The shim deliberately **does not advertise `logicalSessionTimeoutMinutes`**.
@@ -332,10 +348,9 @@ for example `the $lookup stage (pipeline[1].$facet.joined[0])`:
 
 Also rejected: `explain: true` (run explain directly on the cluster that owns
 the key), database-level aggregations (`{aggregate: 1}`, used by
-`$currentOp`, `$listLocalSessions` and `$documents`), and an aggregate
-command that contains a top-level field (such as `pipeline`) more than once.
-MongoDB rejects duplicate fields, but DocumentDB uses the last one, which
-would run a pipeline other than the one the shim checked.
+`$currentOp`, `$listLocalSessions` and `$documents`), and, like every
+routed command, an aggregate that contains a top-level field such as
+`pipeline` twice (see [Duplicated fields](#duplicated-fields)).
 
 The [cursor limits of `find`](#reads) apply: the result must fit in the
 first batch (101 documents by default, at most 16 MiB). Raise
@@ -378,7 +393,8 @@ cluster name prepended where several clusters are involved.
 | 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates, rejected aggregation stages, `explain`, database-level aggregations |
 | 61 | ShardKeyNotFound | A filter without shard-key equality, an aggregation on a sharded collection that doesn't start with a shard-key `$match`, or a document without the shard key |
 | 66 | ImmutableField | An update would change or remove the shard key |
-| 2 | BadValue | Unsupported shard-key value type |
+| 2 | BadValue | Unsupported shard-key value type, or a document that contains the shard-key field more than once |
+| 40413 | IDLDuplicateField | A command or an update/delete statement that contains a field twice, with MongoDB's error message |
 | 72 | InvalidOptions | `lsid` / `txnNumber`, empty or oversized batches |
 | 73 | InvalidNamespace | Access to the reserved `shardshim_meta` database, or a database name that differs only in case from one holding sharded collections |
 | 6 / 89 | HostUnreachable / NetworkTimeout | A cluster is unreachable or failing over, or `backendTimeout` expired |
@@ -595,7 +611,11 @@ cover:
 - the error codes DocumentDB uses for invalid commands;
 - the handshake fields that DocumentDB omits and the shim sends as mongos
   does (`connectionId`, `helloOk`, `gitVersion`, `modules`, `debug`), and
-  `endSessions`, which DocumentDB rejects and the shim accepts.
+  `endSessions`, which DocumentDB rejects and the shim accepts;
+- commands with duplicated fields, which DocumentDB accepts and the shim
+  rejects as MongoDB does. `TestDuplicatedFields` skips itself on
+  DocumentDB, and `test/e2e` checks that the shim rejects them in front of
+  DocumentDB.
 
 On 2026-12-21 the whole suite passed against DocumentDB 8.0.3 (4 clusters,
 each a single db.r8g.large instance, 3 behind the shim and 1 as the
@@ -621,6 +641,8 @@ aren't compared:
   when it compares replies);
 - `_id` uniqueness across clusters when `_id` isn't the shard key (see
   [Indexes](#indexes)), so test data uses distinct `_id`s;
+- documents that contain the shard-key field twice, which MongoDB stores and
+  the shim rejects on sharded collections (see [Duplicated fields](#duplicated-fields));
 - everything the shim rejects on purpose (see
   [What is supported](#what-is-supported)), which `test/e2e` covers;
 - behaviour that depends on the reference being a standalone server, such as

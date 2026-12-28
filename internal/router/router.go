@@ -179,6 +179,9 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 		if err := r.checkDatabase(db); err != nil {
 			return nil, err
 		}
+		if err := checkDuplicates(cmd, name); err != nil {
+			return nil, err
+		}
 	}
 
 	// Every command handled here (anything not rejected with CommandNotFound
@@ -224,6 +227,27 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 	return nil, mongoerr.New(mongoerr.CodeCommandNotFound,
 		"no such command: '%s'. shardshim v1 supports: find, aggregate, insert, update, delete, hello, isMaster, ping, "+
 			"buildInfo, whatsmyuri, endSessions", name)
+}
+
+// checkDuplicates rejects a command routed to a shard that contains a
+// top-level field more than once, as MongoDB does. The shim validates the
+// first occurrence of a field, but Amazon DocumentDB accepts duplicated
+// fields and uses the last one (or, for the operations array of a write,
+// all of them), which would execute something the shim never checked.
+func checkDuplicates(cmd bsoncore.Document, name string) *mongoerr.Error {
+	key, dup := bsonutil.Duplicate(cmd)
+	if !dup {
+		return nil
+	}
+	if name == "find" {
+		name = "FindCommandRequest" // MongoDB's name for the find command in this error
+	}
+	return duplicateError(name + "." + key)
+}
+
+// duplicateError is MongoDB's error for a duplicated field at path.
+func duplicateError(path string) *mongoerr.Error {
+	return mongoerr.New(mongoerr.CodeIDLDuplicateField, "BSON field '%s' is a duplicate field", path)
 }
 
 func transactionsError(what string) *mongoerr.Error {

@@ -40,6 +40,47 @@ func Lookup(doc bsoncore.Document, key string) (bsoncore.Value, bool) {
 	return v, err == nil
 }
 
+// Duplicate returns the first key that occurs more than once among the
+// top-level fields of doc, and whether there is one.
+//
+// MongoDB rejects commands with duplicated fields, but some
+// MongoDB-compatible servers (Amazon DocumentDB) accept them and use the
+// last occurrence, while Lookup returns the first. A command the shim
+// validates must therefore not contain duplicates.
+func Duplicate(doc bsoncore.Document) (string, bool) {
+	elems := Elements(doc)
+	if len(elems) <= 16 {
+		// Few fields: comparing pairs is cheaper than building a map.
+		for i := 1; i < len(elems); i++ {
+			for j := range i {
+				if elems[i].Key() == elems[j].Key() {
+					return elems[i].Key(), true
+				}
+			}
+		}
+		return "", false
+	}
+	seen := make(map[string]bool, len(elems))
+	for _, e := range elems {
+		if seen[e.Key()] {
+			return e.Key(), true
+		}
+		seen[e.Key()] = true
+	}
+	return "", false
+}
+
+// Count returns the number of top-level fields of doc named key.
+func Count(doc bsoncore.Document, key string) int {
+	n := 0
+	for _, e := range Elements(doc) {
+		if e.Key() == key {
+			n++
+		}
+	}
+	return n
+}
+
 // AsInt64 converts a numeric BSON value (int32, int64 or a double holding an
 // integral value) to an int64.
 func AsInt64(v bsoncore.Value) (int64, bool) {
