@@ -175,7 +175,7 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 	}
 
 	switch name {
-	case "find", "aggregate", "insert", "update", "delete":
+	case "find", "aggregate", "insert", "update", "delete", "dbStats", "dbstats":
 		if err := r.checkDatabase(db); err != nil {
 			return nil, err
 		}
@@ -210,6 +210,8 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 		return r.delete(ctx, db, cmd)
 	case "aggregate":
 		return r.aggregate(ctx, db, cmd)
+	case "dbStats", "dbstats":
+		return r.dbStats(ctx, db, cmd)
 	case "createIndexes", "dropIndexes":
 		return nil, mongoerr.Unsupported(mongoerr.CodeCommandNotSupported, mongoerr.IssueIndexes,
 			"creating or dropping indexes (%s); create or drop the index directly on every shard for sharded "+
@@ -225,8 +227,8 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 				"authenticates to the shards with the credentials in its configuration file", name)
 	}
 	return nil, mongoerr.New(mongoerr.CodeCommandNotFound,
-		"no such command: '%s'. shardshim v1 supports: find, aggregate, insert, update, delete, hello, isMaster, ping, "+
-			"buildInfo, whatsmyuri, endSessions", name)
+		"no such command: '%s'. shardshim v1 supports: find, aggregate, insert, update, delete, dbStats, hello, "+
+			"isMaster, ping, buildInfo, whatsmyuri, endSessions", name)
 }
 
 // checkDuplicates rejects a command routed to a shard that contains a
@@ -239,8 +241,11 @@ func checkDuplicates(cmd bsoncore.Document, name string) *mongoerr.Error {
 	if !dup {
 		return nil
 	}
-	if name == "find" {
+	switch name {
+	case "find":
 		name = "FindCommandRequest" // MongoDB's name for the find command in this error
+	case "dbstats":
+		name = "dbStats" // MongoDB names the command dbStats in this error, whatever the spelling
 	}
 	return duplicateError(name + "." + key)
 }
