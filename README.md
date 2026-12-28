@@ -1,3 +1,12 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/logo-kit/readme-banner-1280x320.png">
+    <source media="(prefers-color-scheme: light)" srcset="images/logo-kit/readme-banner-light-1280x320.png">
+    <img src="images/logo-kit/readme-banner-1280x320.png" alt="mongodb-simple-shard-shim banner" width="100%">
+  </picture>
+</p>
+
+
 # mongodb-simple-shard-shim
 
 `shardshim` is a small sharding router for MongoDB and MongoDB-compatible

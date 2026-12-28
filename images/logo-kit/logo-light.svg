@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+<defs>
+ <filter id="glow" filterUnits="userSpaceOnUse" x="-50" y="-50" width="612" height="612"><feGaussianBlur stdDeviation="2.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+ <radialGradient id="bg" cx="50%" cy="60%" r="70%"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#E3F4FA"/></radialGradient>
+<linearGradient id="fadeg" gradientUnits="userSpaceOnUse" x1="0" y1="400" x2="0" y2="488"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+ <mask id="fade" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><rect width="512" height="512" fill="url(#fadeg)"/></mask>
+</defs>
+<rect width="512" height="512" rx="64" fill="url(#bg)"/>
+<g mask="url(#fade)"><path d="M256,486 L256,396" stroke="#00ADD8" stroke-width="44" opacity="0.22" stroke-linecap="round"/><path d="M244,486 L244,402" fill="none" stroke="#0086B3" stroke-width="6" stroke-linecap="round" stroke-dasharray="10 12" opacity="1" filter="url(#glow)"></path><path d="M256,486 L256,402" fill="none" stroke="#0086B3" stroke-width="6" stroke-linecap="round" stroke-dasharray="10 12" opacity="1" filter="url(#glow)"></path><path d="M268,486 L268,402" fill="none" stroke="#0086B3" stroke-width="6" stroke-linecap="round" stroke-dasharray="10 12" opacity="1" filter="url(#glow)"></path></g>
+<path d="M256,264 C256,194 92,260 92,184" fill="none" stroke="#00ADD8" stroke-width="3" opacity="0.25"/>
+<path d="M256,264 C256,194 92,260 92,184" fill="none" stroke="#0086B3" stroke-width="3.5" stroke-linecap="round" stroke-dasharray="6 14" opacity="1" filter="url(#glow)"></path>
+<path d="M256,264 C256,194 192,206 192,130" fill="none" stroke="#00ADD8" stroke-width="3" opacity="0.25"/>
+<path d="M256,264 C256,194 192,206 192,130" fill="none" stroke="#0086B3" stroke-width="3.5" stroke-linecap="round" stroke-dasharray="6 14" opacity="1" filter="url(#glow)"></path>
+<path d="M256,264 C256,194 320,206 320,130" fill="none" stroke="#00ADD8" stroke-width="3" opacity="0.25"/>
+<path d="M256,264 C256,194 320,206 320,130" fill="none" stroke="#0086B3" stroke-width="3.5" stroke-linecap="round" stroke-dasharray="6 14" opacity="1" filter="url(#glow)"></path>
+<path d="M256,264 C256,194 420,260 420,184" fill="none" stroke="#00ADD8" stroke-width="3" opacity="0.25"/>
+<path d="M256,264 C256,194 420,260 420,184" fill="none" stroke="#0086B3" stroke-width="3.5" stroke-linecap="round" stroke-dasharray="6 14" opacity="1" filter="url(#glow)"></path>
+<polygon points="92.0,116.0 121.4,133.0 121.4,167.0 92.0,184.0 62.6,167.0 62.6,133.0" fill="#00ADD8"/>
+<polygon points="192.0,62.0 221.4,79.0 221.4,113.0 192.0,130.0 162.6,113.0 162.6,79.0" fill="#00ADD8"/>
+<polygon points="320.0,62.0 349.4,79.0 349.4,113.0 320.0,130.0 290.6,113.0 290.6,79.0" fill="#00ADD8"/>
+<polygon points="420.0,116.0 449.4,133.0 449.4,167.0 420.0,184.0 390.6,167.0 390.6,133.0" fill="#00ADD8"/>
+<polygon points="256.0,264.0 313.2,297.0 256.0,330.0 198.8,297.0" fill="#0B1450"/>
+<polygon points="198.8,297.0 256.0,330.0 256.0,396.0 198.8,363.0" fill="#00ADD8"/>
+<polygon points="256.0,330.0 313.2,297.0 313.2,363.0 256.0,396.0" fill="#1557FF"/>
+<polygon points="256.0,258.0 318.4,294.0 318.4,366.0 256.0,402.0 193.6,366.0 193.6,294.0" fill="none" stroke="#0086B3" stroke-width="2" opacity="0.6"></polygon>
+</svg>
