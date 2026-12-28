@@ -20,7 +20,6 @@ const IssueURL = "https://github.com/tmcallaghan/mongodb-simple-shard-shim/issue
 const (
 	IssueAuth               = 1
 	IssueCursors            = 2
-	IssueAggregateMatch     = 3
 	IssueFindAnd            = 4
 	IssueAggregateAnd       = 5
 	IssueOrderedInserts     = 6

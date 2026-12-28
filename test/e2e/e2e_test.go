@@ -514,11 +514,7 @@ func TestUnshardedCollectionsLiveOnClusterOne(t *testing.T) {
 func TestUnsupportedOperations(t *testing.T) {
 	e := newEnv(t)
 	users := e.coll(usersColl)
-	_, err := users.Aggregate(bg, mongo.Pipeline{{{Key: "$match", Value: bson.D{{Key: "userId", Value: 1}}}}})
-	requireCode(t, err, mongoerr.CodeCommandNotSupported, "aggregate", issue(mongoerr.IssueAggregateMatch))
-	_, err = users.CountDocuments(bg, bson.D{{Key: "userId", Value: 1}})
-	requireCode(t, err, mongoerr.CodeCommandNotSupported, "aggregate")
-	_, err = users.Indexes().CreateOne(bg, mongo.IndexModel{Keys: bson.D{{Key: "a", Value: 1}}})
+	_, err := users.Indexes().CreateOne(bg, mongo.IndexModel{Keys: bson.D{{Key: "a", Value: 1}}})
 	requireCode(t, err, mongoerr.CodeCommandNotSupported, "indexes (createIndexes)", issue(mongoerr.IssueIndexes))
 	err = users.Indexes().DropOne(bg, "a_1")
 	requireCode(t, err, mongoerr.CodeCommandNotSupported, "indexes (dropIndexes)", issue(mongoerr.IssueIndexes))

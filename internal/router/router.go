@@ -1,6 +1,6 @@
 // Package router implements command handling: the mongos-style handshake,
-// routing of find/insert/update/delete to shards, and the descriptive
-// rejection of everything shardshim v1 does not support.
+// routing of find/aggregate/insert/update/delete to shards, and the
+// descriptive rejection of everything shardshim v1 does not support.
 package router
 
 import (
@@ -38,7 +38,7 @@ const ReservedDatabase = "shardshim_meta"
 // ErrCursorNotExhausted is returned by Backend.Find when the backend's first
 // batch did not contain the complete result. The backend closes the cursor
 // before returning it.
-var ErrCursorNotExhausted = errors.New("find returned an open cursor")
+var ErrCursorNotExhausted = errors.New("the first batch did not hold the complete result")
 
 // Backend is a shard replica set.
 type Backend interface {
@@ -48,9 +48,10 @@ type Backend interface {
 	// (which may be an {ok: 0} error reply) or, if no reply was received, an
 	// error, preferably a *mongoerr.Error.
 	RunCommand(ctx context.Context, db string, cmd bsoncore.Document, rp *readpref.ReadPref) (bsoncore.Document, error)
-	// Find runs a find command and returns a reply of the form
-	// {cursor: {firstBatch: [...], id: 0, ns}, ok: 1}, the server's error
-	// reply, ErrCursorNotExhausted, or a transport error.
+	// Find runs a command that returns a cursor (find or aggregate) and
+	// returns a reply of the form {cursor: {firstBatch: [...], id: 0, ns},
+	// ok: 1}, the server's error reply, ErrCursorNotExhausted, or a
+	// transport error.
 	Find(ctx context.Context, db, ns string, cmd bsoncore.Document, rp *readpref.ReadPref) (bsoncore.Document, error)
 }
 
@@ -174,7 +175,7 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 	}
 
 	switch name {
-	case "find", "insert", "update", "delete":
+	case "find", "aggregate", "insert", "update", "delete":
 		if err := r.checkDatabase(db); err != nil {
 			return nil, err
 		}
@@ -205,9 +206,7 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 	case "delete":
 		return r.delete(ctx, db, cmd)
 	case "aggregate":
-		return nil, mongoerr.Unsupported(mongoerr.CodeCommandNotSupported, mongoerr.IssueAggregateMatch,
-			"the aggregate command; aggregations are rejected because they may need to read from every shard "+
-				"(use find with an exact equality match on the shard key instead)")
+		return r.aggregate(ctx, db, cmd)
 	case "createIndexes", "dropIndexes":
 		return nil, mongoerr.Unsupported(mongoerr.CodeCommandNotSupported, mongoerr.IssueIndexes,
 			"creating or dropping indexes (%s); create or drop the index directly on every shard for sharded "+
@@ -223,7 +222,7 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 				"authenticates to the shards with the credentials in its configuration file", name)
 	}
 	return nil, mongoerr.New(mongoerr.CodeCommandNotFound,
-		"no such command: '%s'. shardshim v1 supports: find, insert, update, delete, hello, isMaster, ping, "+
+		"no such command: '%s'. shardshim v1 supports: find, aggregate, insert, update, delete, hello, isMaster, ping, "+
 			"buildInfo, whatsmyuri, endSessions", name)
 }
 
@@ -439,15 +438,23 @@ func (r *Router) find(ctx context.Context, db string, cmd bsoncore.Document) (bs
 		}
 		shard = shardkey.ShardFor(c, len(r.shards))
 	}
+	return r.cursorCommand(ctx, db, ns, shard, cmd, rp, "find", "set batchSize (and limit)")
+}
+
+// cursorCommand sends a find or aggregate command to a shard. The result
+// must fit in the first batch: cursors are not supported. what names the
+// operation and fix says how to make the result fit, in error messages.
+func (r *Router) cursorCommand(ctx context.Context, db, ns string, shard int, cmd bsoncore.Document,
+	rp *readpref.ReadPref, what, fix string) (bsoncore.Document, *mongoerr.Error) {
 	ctx, cancel := r.backendContext(ctx)
 	defer cancel()
 	b := r.shards[shard]
 	reply, ferr := b.Find(ctx, db, ns, forwardable(cmd), rp)
 	if errors.Is(ferr, ErrCursorNotExhausted) {
 		return nil, mongoerr.Unsupported(mongoerr.CodeNotImplemented, mongoerr.IssueCursors,
-			"results that do not fit in a single batch: the find on %s matched more documents than the first "+
-				"batch holds (101 documents by default, at most 16 MiB), so the shim closed the cursor. Set "+
-				"batchSize (and limit) large enough to return the entire result in the first batch", ns)
+			"results that do not fit in a single batch: the %s on %s returned more documents than the first "+
+				"batch holds (101 documents by default, at most 16 MiB), so the shim closed the cursor. To "+
+				"return the entire result in the first batch, %s large enough", what, ns, fix)
 	}
 	if ferr != nil {
 		return nil, r.transportError(ctx, b, ferr)

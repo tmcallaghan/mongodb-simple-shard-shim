@@ -84,9 +84,9 @@ func (s *Shard) RunCommand(ctx context.Context, db string, cmd bsoncore.Document
 	return nil, transport(err)
 }
 
-// Find runs a find command. If the first batch does not hold the complete
-// result, the cursor is killed on the server that owns it and
-// router.ErrCursorNotExhausted is returned.
+// Find runs a command that returns a cursor: find or aggregate. If the first
+// batch does not hold the complete result, the cursor is killed on the
+// server that owns it and router.ErrCursorNotExhausted is returned.
 func (s *Shard) Find(ctx context.Context, db, ns string, cmd bsoncore.Document, rp *readpref.ReadPref) (bsoncore.Document, error) {
 	cur, err := s.client.Database(db).RunCommandCursor(ctx, bson.Raw(cmd), options.RunCmd().SetReadPreference(rp))
 	if err != nil {

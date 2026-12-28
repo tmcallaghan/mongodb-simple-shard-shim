@@ -86,7 +86,7 @@ func TestCheckFind(t *testing.T) {
 		{cursor(0, bson.D{full[0], full[1], {Key: "k", Value: int32(2)}, full[3], full[4], full[5]}), 7, false, "document k=2 is "},
 	}
 	for i, tc := range cases {
-		got := s.checkFind(reply(tc.reply), 2, tc.v, 3, tc.proj)
+		got := s.checkFind(reply(tc.reply), "find", 2, tc.v, 3, tc.proj)
 		if (tc.msg == "") != (got == "") || !strings.Contains(got, tc.msg) {
 			t.Errorf("case %d: got %q, want %q", i, got, tc.msg)
 		}

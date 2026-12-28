@@ -11,10 +11,10 @@
 
 `shardshim` is a small sharding router for MongoDB and MongoDB-compatible
 databases such as Amazon DocumentDB. Client applications connect to it
-exactly as they would connect to `mongos`. It routes `find`, `insert`,
-`update` and `delete` operations to one of several **independent replica
-sets** ("clusters"), selecting the cluster by **hashing a single shard-key
-field**.
+exactly as they would connect to `mongos`. It routes `find`, `aggregate`,
+`insert`, `update` and `delete` operations to one of several **independent
+replica sets** ("clusters"), selecting the cluster by **hashing a single
+shard-key field**.
 
 ```
                          ┌───────────────┐   cluster 1 (replica set) ← also holds every unsharded collection
@@ -65,6 +65,7 @@ client, _ := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:27017/
 users := client.Database("app").Collection("users")       // sharded on userId
 users.InsertOne(ctx, bson.D{{"userId", 42}, {"name", "Ada"}})
 users.FindOne(ctx, bson.D{{"userId", 42}})
+users.Aggregate(ctx, mongo.Pipeline{{{"$match", bson.D{{"userId", 42}}}}, {{"$group", bson.D{{"_id", "$name"}}}}})
 ```
 
 `shardshim -version` prints the version. SIGINT/SIGTERM trigger a graceful
@@ -139,9 +140,10 @@ at startup.
 | `find` | ✅ The filter must be **exactly** `{key: v}` or `{key: {$eq: v}}`. projection, sort, skip, limit, hint and batchSize are all fine. The result must fit in the first batch ([#2](../../issues/2)). | ✅ Any filter. The result must fit in the first batch. |
 | `update` / upsert / replace | ✅ `q` must be exactly the shard-key equality. The shard key must not change. Ordered batches must target a single cluster ([#7](../../issues/7)). | ✅ |
 | `delete` | ✅ `q` must be exactly the shard-key equality. Ordered batches must target a single cluster ([#7](../../issues/7)). | ✅ |
+| `aggregate` (and so `countDocuments`) | ✅ The pipeline must **start with** `{$match: {key: v}}` or `{$match: {key: {$eq: v}}}`, exactly the `find` rule. Any later stages are fine, except those that read or write other collections. The result must fit in the first batch ([#2](../../issues/2)). See [Aggregations](#aggregations). | ✅ Any pipeline, except stages that read or write other collections. The result must fit in the first batch. |
 | `hello` / `isMaster`, `ping`, `buildInfo`, `whatsmyuri`, `endSessions` | answered by the shim | |
-| `aggregate` (and so `countDocuments`) | ❌ [#3](../../issues/3), [#5](../../issues/5) | ❌ |
-| Shard-key equality plus other predicates | ❌ [#4](../../issues/4) | n/a |
+| Shard-key equality plus other predicates | ❌ in `find` [#4](../../issues/4), in a leading `$match` [#5](../../issues/5) | n/a |
+| `$lookup`, `$graphLookup`, `$unionWith`, `$out`, `$merge`, change streams | ❌ They read or write other collections, which may be sharded or on another cluster. | ❌ |
 | `getMore`, `killCursors` | ❌ [#2](../../issues/2) | ❌ |
 | `createIndexes`, `dropIndexes` | ❌ [#8](../../issues/8). Create indexes directly on the clusters. | ❌ |
 | Transactions, sessions, retryable writes | ❌ A transaction spanning clusters would need two-phase commit. | ❌ |
@@ -279,6 +281,71 @@ cursor on that cluster** and returns a descriptive `NotImplemented` error.
 Set `batchSize` (and `limit`) to at least the expected result size.
 `findOne` always works.
 
+### Aggregations
+
+An `aggregate` on a sharded collection is routed by its **first stage**,
+which must be a `$match` that is **exactly** an equality on the shard key,
+the same rule as a `find` filter: `{$match: {userId: 42}}` or `{$match:
+{userId: {$eq: 42}}}`. Every document with that shard-key value lives on one
+cluster, so the shim sends the **whole pipeline unchanged** to that cluster.
+The result is exactly what the pipeline returns when it runs directly on
+that cluster. The stages after the `$match` are unrestricted: `$group`,
+`$sort`, `$project`, `$unwind`, `$facet`, `$bucket`, `$count`, `$sample`,
+a second `$match` on any field, and so on. A stage may even change the
+shard-key field in its output. The driver helper `countDocuments({userId:
+42})` sends exactly such a pipeline, so it works too.
+
+```js
+db.users.aggregate([
+  { $match: { userId: 42 } },               // routes to the cluster that owns userId 42
+  { $group: { _id: "$status", n: { $sum: 1 } } },
+  { $sort: { n: -1 } }
+])
+```
+
+On a sharded collection, these are rejected before anything is sent:
+
+- an empty pipeline, or a first stage other than `$match` (`ShardKeyNotFound`,
+  61). A `$match` on the shard key that is not the first stage doesn't count;
+- a leading `$match` with anything besides the shard-key equality, for
+  example `{userId: 42, status: "active"}` or `$and` (`NotImplemented`,
+  [#5](../../issues/5)), a non-equality operator such as `$in` or `$gte`, or
+  an unsupported key type such as `null` (see [How routing works](#how-routing-works));
+- `collation`, for the reason given in [How routing works](#how-routing-works);
+- `$collStats`, `$indexStats`, `$planCacheStats`, `$listCatalog` and
+  `$listSearchIndexes`, which would describe only one cluster's part of the
+  collection. The server already accepts them only as the first stage.
+
+An aggregate on an **unsharded** collection may use any pipeline, and runs on
+cluster 1, which holds the whole collection.
+
+On every collection, these are rejected wherever they appear, including
+inside `$facet` sub-pipelines. The error names the stage and its position,
+for example `the $lookup stage (pipeline[1].$facet.joined[0])`:
+
+| Stage | Why |
+|---|---|
+| `$lookup`, `$graphLookup`, `$unionWith` | They read another collection, which may be sharded, or unsharded on another cluster than the one running the pipeline. |
+| `$out`, `$merge` | They write to another collection, and the shim can't route those writes. |
+| `$changeStream`, `$changeStreamSplitLargeEvent` (and so `watch()`) | Change streams need cursors that stay open ([#2](../../issues/2)), and would see the changes on one cluster only. |
+| `$listSessions` | It would list one cluster's sessions only. |
+
+Also rejected: `explain: true` (run explain directly on the cluster that owns
+the key), database-level aggregations (`{aggregate: 1}`, used by
+`$currentOp`, `$listLocalSessions` and `$documents`), and an aggregate
+command that contains a top-level field (such as `pipeline`) more than once.
+MongoDB rejects duplicate fields, but DocumentDB uses the last one, which
+would run a pipeline other than the one the shim checked.
+
+The [cursor limits of `find`](#reads) apply: the result must fit in the
+first batch (101 documents by default, at most 16 MiB). Raise
+`cursor.batchSize` (`SetBatchSize` / `batchSize` in the drivers) or reduce
+the result in the pipeline, for example with `$limit` or `$group`. A
+`cursor.batchSize` of 0 asks for an empty first batch, so it fails unless
+the result is empty. `$readPreference`, `readConcern`, `maxTimeMS`, `hint`,
+`comment`, `let`, `allowDiskUse` and the other options are forwarded
+unchanged.
+
 ### Timeouts
 
 `maxTimeMS` from the client, including the one drivers derive from context
@@ -307,9 +374,9 @@ cluster name prepended where several clusters are involved.
 | Code | Name | When |
 |---|---|---|
 | 59 | CommandNotFound | Command not implemented by the shim |
-| 115 | CommandNotSupported | aggregate, index commands, cursors, transactions, authentication |
-| 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates |
-| 61 | ShardKeyNotFound | A filter without shard-key equality, or a document without the shard key |
+| 115 | CommandNotSupported | index commands, cursors, transactions, authentication |
+| 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates, rejected aggregation stages, `explain`, database-level aggregations |
+| 61 | ShardKeyNotFound | A filter without shard-key equality, an aggregation on a sharded collection that doesn't start with a shard-key `$match`, or a document without the shard key |
 | 66 | ImmutableField | An update would change or remove the shard key |
 | 2 | BadValue | Unsupported shard-key value type |
 | 72 | InvalidOptions | `lsid` / `txnNumber`, empty or oversized batches |
@@ -406,7 +473,9 @@ The suite has **100% statement coverage** of every package, measured with
   equivalence, multi-cluster `InsertMany`/`BulkWrite` with remapped error and
   upsert indexes, shard-key immutability, rejections, cursor limits, batches
   over 16 MiB, unacknowledged writes, the legacy handshake, concurrency, and
-  context deadlines.
+  context deadlines. Aggregations are compared with the same pipeline run
+  directly on the owning cluster, while decoy documents planted on the other
+  clusters prove that the shim reads only the owner.
 - **Differential tests** (`test/differential`) run every supported operation
   both through the shim and against a single unsharded MongoDB, and compare
   the results (see below).
@@ -447,7 +516,10 @@ After every step the harness checks three things:
    Types count: `int32(1)` and `int64(1)` differ. A `find` must return its
    whole result in the shim's first batch, and that result must equal the
    reference's complete cursor. Results are compared in order when the
-   command sorts, and as multisets otherwise.
+   command sorts, and as multisets otherwise. An `aggregate` is also run
+   directly on the cluster that owns the shard key of its leading `$match`
+   (cluster 1 for unsharded collections), and the shim's result must equal
+   that cluster's too.
 2. **The data is identical.** The complete contents of every test
    collection, read directly from the 3 clusters and combined, must equal
    the reference's, including field order and BSON types.
@@ -474,7 +546,14 @@ The suites cover every command the shim handles:
   differ between servers; replacements; upserts; multi-cluster batches with
   remapped indexes; and options;
 - `delete`: on sharded and unsharded collections;
-- the driver's CRUD and `BulkWrite` APIs.
+- `aggregate`: shard-key equality forms in the leading `$match`, followed by
+  `$sort`, `$skip`, `$limit`, `$project`, `$addFields`/`$set`, `$unset`,
+  `$replaceRoot`/`$replaceWith`, `$unwind`, `$group` with its accumulators,
+  `$count`, `$sortByCount`, `$bucket`, `$facet`, `$sample`, `$redact` and
+  later `$match` stages; the options (`cursor.batchSize`, `hint`,
+  `maxTimeMS`, `readConcern`, `let`, `allowDiskUse`, …); relayed errors;
+  first-batch boundaries; and arbitrary pipelines on unsharded collections;
+- the driver's CRUD, `Aggregate`, `CountDocuments` and `BulkWrite` APIs.
 
 Harness self-tests create divergences behind the harness's back and check
 that it reports each one, so a broken comparison can't make the suite pass
@@ -509,7 +588,7 @@ cases whose outcome differs on DocumentDB expect DocumentDB's outcome. The
 shim's replies and data are still compared with the reference's. These cases
 cover:
 
-- features DocumentDB doesn't support: `let`, collation, pipeline updates,
+- features DocumentDB doesn't support: `let` (also in aggregations), collation, pipeline updates,
   `hint` on deletes, `returnKey`, `allowDiskUse`, `noCursorTimeout`,
   non-`$jsonSchema` validators, and the JavaScript, Symbol,
   JavaScript-with-scope and DBPointer types;
@@ -520,7 +599,10 @@ cover:
 
 On 2026-12-21 the whole suite passed against DocumentDB 8.0.3 (4 clusters,
 each a single db.r8g.large instance, 3 behind the shim and 1 as the
-reference), with no differences between the shim and the reference.
+reference), with no differences between the shim and the reference. On
+2026-12-28 it passed again, including the aggregation tests, with 3 clusters
+behind the shim. For that run the reference was a separately named database
+on the first cluster, not a fourth cluster.
 
 **Intentional differences** between the shim and a single server, which
 aren't compared:
@@ -533,10 +615,10 @@ aren't compared:
   drivers and mongod 5.1+ rejects (see [Handshake](#handshake));
 - values that differ between any two servers: generated `ObjectId`s, which
   are masked, and `$currentDate` and `showRecordId`, which aren't tested;
-- top-level `find` reply fields besides `cursor` and `ok`: the shim builds
-  its `find` replies itself, so it doesn't relay, for example, the
-  `waitedMS` field that DocumentDB adds (`shimverify` ignores `waitedMS` when
-  it compares replies);
+- top-level `find` and `aggregate` reply fields besides `cursor` and `ok`:
+  the shim builds these replies itself, so it doesn't relay, for example,
+  the `waitedMS` field that DocumentDB adds (`shimverify` ignores `waitedMS`
+  when it compares replies);
 - `_id` uniqueness across clusters when `_id` isn't the shard key (see
   [Indexes](#indexes)), so test data uses distinct `_id`s;
 - everything the shim rejects on purpose (see
@@ -568,6 +650,8 @@ deployment?
 It runs a seeded mix of every operation the shim routes:
 
 - point `find`s, some with a projection;
+- aggregations with a shard-key `$match`, followed by a `$limit` or a
+  `$project`;
 - single inserts, which fail with a duplicate key error if the document
   exists;
 - unordered insert batches spanning clusters, and ordered insert batches on
@@ -586,7 +670,8 @@ Three independent checks run:
 1. **Every reply has the expected outcome.** An in-memory model of every
    document predicts each reply: `n`, `nModified`, the upserted `_id`s and
    their indexes, the indexes of duplicate-key write errors, and the exact
-   document a `find` returns (every field, value and BSON type).
+   document a `find` or an aggregation returns (every field, value and BSON
+   type).
 2. **The shim's replies equal the reference's** (with `-reference`).
    - `-mode lockstep` (the default) sends every command to the shim and to the
      reference concurrently, and compares the two normalized replies byte for
@@ -788,7 +873,6 @@ These are tracked as GitHub issues:
 
 - [#1](../../issues/1) Authentication for client connections
 - [#2](../../issues/2) Cursor support (`getMore` / `killCursors`) via shim-side cursor ids
-- [#3](../../issues/3) Aggregations whose first stage is `$match` with shard-key equality
 - [#4](../../issues/4) `find` with shard-key equality plus additional `$and` predicates
 - [#5](../../issues/5) Aggregations with shard-key equality plus additional `$and` predicates
 - [#6](../../issues/6) Ordered batch inserts spanning clusters

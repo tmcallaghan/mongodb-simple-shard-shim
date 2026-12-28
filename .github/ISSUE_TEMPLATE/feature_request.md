@@ -6,7 +6,7 @@ labels: enhancement
 
 ## The operation or option
 
-<!-- e.g. "aggregate with $match on the shard key followed by $group". Check the open issues first: many v1 limitations are already tracked. -->
+<!-- e.g. "distinct on a sharded collection with an equality match on the shard key". Check the open issues first: many v1 limitations are already tracked. -->
 
 ## Why you need it
 

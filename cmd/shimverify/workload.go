@@ -22,6 +22,7 @@ import (
 // Operation kinds of the mixed workload.
 const (
 	opFind          = iota // find by shard key, limit 1, sometimes with a projection
+	opAggregate            // aggregation whose $match is on the shard key, then $limit or $project
 	opUpdate               // one $set/$inc update, no upsert
 	opReplace              // one replacement upsert
 	opInsert               // insert one document (a duplicate if it exists)
@@ -34,7 +35,7 @@ const (
 	numKinds
 )
 
-var kindNames = [numKinds]string{"find", "update", "replace", "insert", "insertMany", "insertOrdered",
+var kindNames = [numKinds]string{"find", "aggregate", "update", "replace", "insert", "insertMany", "insertOrdered",
 	"delete", "updateBatch", "deleteBatch", "incHot"}
 
 // codeDuplicateKey is the server's duplicate key error code.
@@ -724,6 +725,8 @@ func (w *worker) next() op {
 	switch kind {
 	case opFind:
 		return w.find()
+	case opAggregate:
+		return w.aggregate()
 	case opUpdate:
 		return w.updateOp(kind, name, w.keys(1), []bool{false})
 	case opReplace:
@@ -794,7 +797,26 @@ func (w *worker) find() op {
 	cmd = append(cmd, bson.E{Key: "limit", Value: int64(1)})
 	v, n := w.m.v[j], w.m.n[j]
 	return op{kind: opFind, name: kindNames[opFind], cmd: cmd, apply: func() {},
-		check: func(r bson.Raw) string { return s.checkFind(r, k, v, n, proj) }}
+		check: func(r bson.Raw) string { return s.checkFind(r, "find", k, v, n, proj) }}
+}
+
+// aggregate is the aggregation equivalent of find: a $match on the shard
+// key, then a $limit or the projection of v and n.
+func (w *worker) aggregate() op {
+	s := w.wl.s
+	j := w.rng.IntN(len(w.m.v))
+	k := w.key(j)
+	proj := w.rng.IntN(2) == 0
+	next := bson.D{{Key: "$limit", Value: int64(1)}}
+	if proj {
+		next = bson.D{{Key: "$project", Value: bson.D{{Key: "v", Value: int32(1)}, {Key: "n", Value: int32(1)}}}}
+	}
+	cmd := bson.D{{Key: "aggregate", Value: s.c.Coll},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$match", Value: w.filter(k)}}, next}},
+		{Key: "cursor", Value: bson.D{}}}
+	v, n := w.m.v[j], w.m.n[j]
+	return op{kind: opAggregate, name: kindNames[opAggregate], cmd: cmd, apply: func() {},
+		check: func(r bson.Raw) string { return s.checkFind(r, "aggregate", k, v, n, proj) }}
 }
 
 // insertOp inserts new documents for the local keys js. Existing ones are

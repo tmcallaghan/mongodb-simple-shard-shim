@@ -1,7 +1,7 @@
 // Command shardshim is a MongoDB-compatible sharding router. Client
-// applications connect to it as if it were mongos; it routes find, insert,
-// update and delete operations to independent shard replica sets by hashing a
-// single shard-key field.
+// applications connect to it as if it were mongos; it routes find, aggregate,
+// insert, update and delete operations to independent shard replica sets by
+// hashing a single shard-key field.
 package main
 
 import (

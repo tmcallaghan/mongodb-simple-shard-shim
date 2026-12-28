@@ -272,6 +272,17 @@ func TestLostUpdate(t *testing.T) {
 	}
 }
 
+func TestWrongAggregateResult(t *testing.T) {
+	c := config(t, "faults")
+	c.Preload, c.Mix = 1, mustMix(t, "aggregate=1")
+	c.wrap = onShim(named("aggregate"), fabricate(bson.D{{Key: "cursor", Value: bson.D{{Key: "firstBatch", Value: bson.A{}},
+		{Key: "id", Value: int64(0)}, {Key: "ns", Value: testDB + ".faults"}}}, {Key: "ok", Value: 1.0}}))
+	res := mustFail(t, c, "aggregate on shim: the aggregate returned 0 documents, want 1")
+	if res.FailureCount != 1 || res.Verified != nil {
+		t.Fatalf("%+v", res)
+	}
+}
+
 func TestWrongFindResult(t *testing.T) {
 	c := config(t, "faults")
 	c.Preload, c.Mix = 1, mustMix(t, "find=1")
@@ -568,7 +579,7 @@ func TestCommandLine(t *testing.T) {
 		t.Fatalf("code %d: %s", code, out.String())
 	}
 	var res Result
-	if err := json.Unmarshal(out.Bytes(), &res); err != nil || !res.Passed || res.Config.Workers != 4 || res.Mix["find"] != 30 {
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || !res.Passed || res.Config.Workers != 4 || res.Mix["find"] != 25 || res.Mix["aggregate"] != 5 {
 		t.Fatalf("%v: %s", err, out.String())
 	}
 
