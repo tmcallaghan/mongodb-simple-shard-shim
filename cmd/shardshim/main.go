@@ -107,11 +107,15 @@ func serve(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	for i, s := range shards {
 		backends[i] = s
 	}
+	// $collStats reports the shim as host:port, as a server reports itself.
+	hostname, _ := os.Hostname()
+	_, port, _ := net.SplitHostPort(cfg.Listen)
 	rt := router.New(backends, router.Options{
 		ShardKeys: cfg.ShardKeys(),
 		Timeout:   time.Duration(cfg.BackendTimeout),
 		Logger:    log,
 		Version:   version,
+		Host:      hostname + ":" + port,
 	})
 
 	ln, err := net.Listen("tcp", cfg.Listen)
