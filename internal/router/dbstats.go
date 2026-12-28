@@ -2,16 +2,12 @@ package router
 
 import (
 	"context"
-	"math"
-	"math/big"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/tmcallaghan/mongodb-simple-shard-shim/internal/bsonutil"
 	"github.com/tmcallaghan/mongodb-simple-shard-shim/internal/mongoerr"
-	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
@@ -76,15 +72,8 @@ func (r *Router) dbStats(ctx context.Context, db string, cmd bsoncore.Document) 
 		// The client's scale was forwarded as is (see dbStatsScale) and
 		// every shard accepted it, so it must have meant no scaling.
 		for _, s := range stats {
-			if v, ok := bsonutil.Lookup(s.reply, "scaleFactor"); ok {
-				if f, integral := bsonutil.AsInt64(v); f != 1 {
-					desc := v.String()
-					if integral {
-						desc = strconv.FormatInt(f, 10)
-					}
-					return nil, mongoerr.New(mongoerr.CodeInternalError,
-						"shard %s applied a scale factor of %s that shardshim did not expect", s.b.Name(), desc)
-				}
+			if err := checkScaleFactor(s, s.reply); err != nil {
+				return nil, err
 			}
 		}
 		scale = 1
@@ -145,92 +134,9 @@ func countCollections(reply bsoncore.Document, names []string) int64 {
 }
 
 // dbStatsScale returns the client's scale and the dbStats command to send
-// to the shards. The shards compute unscaled values, which are summed and
-// then scaled, exactly as one server scales its own totals: a valid scale
-// is replaced with 1. MongoDB and Amazon DocumentDB both truncate a
-// fractional double scale towards zero. A scale that both reject (below 1,
-// NaN, or not a number) and null (which MongoDB ignores and DocumentDB
-// rejects) are forwarded unchanged, so that the shards report their own
-// error; the returned scale is then 0. Scales whose conversion differs
-// between the servers are rejected: fractional decimals, and values beyond
-// the int64 range, whose conversion even depends on the processor MongoDB
-// runs on (on x86-64 a double of 2^63 or more becomes the smallest int64).
+// to the shards (see commandScale).
 func dbStatsScale(cmd bsoncore.Document) (int64, bsoncore.Document, *mongoerr.Error) {
-	cmd = forwardable(cmd)
-	v, ok := bsonutil.Lookup(cmd, "scale")
-	if !ok {
-		return 1, cmd, nil
-	}
-	scale := int64(0)
-	switch v.Type {
-	case bsoncore.TypeInt32, bsoncore.TypeInt64:
-		scale, _ = bsonutil.AsInt64(v)
-	case bsoncore.TypeDouble:
-		switch f := v.Double(); {
-		case f >= math.MaxInt64: // also +Inf; float64(MaxInt64) is 2^63
-			return 0, nil, unsupportedScale(strconv.FormatFloat(f, 'g', -1, 64))
-		case f >= 1:
-			scale = int64(f)
-		}
-	case bsoncore.TypeDecimal128:
-		s, err := decimalScale(bson.NewDecimal128(v.Decimal128()))
-		if err != nil {
-			return 0, nil, err
-		}
-		scale = s
-	}
-	if scale < 1 {
-		return 0, cmd, nil
-	}
-	out := make([]byte, 0, len(cmd))
-	idx, out := bsoncore.AppendDocumentStart(out)
-	for _, e := range bsonutil.Elements(cmd) {
-		if e.Key() == "scale" {
-			out = bsoncore.AppendInt32Element(out, "scale", 1)
-		} else {
-			out = append(out, e...)
-		}
-	}
-	return scale, bsonutil.EndDocument(out, idx), nil
-}
-
-// unsupportedScale is the error for a dbStats scale that MongoDB and
-// DocumentDB convert differently.
-func unsupportedScale(scale string) *mongoerr.Error {
-	return mongoerr.Unsupported(mongoerr.CodeNotImplemented, 0,
-		"a scale of %s in dbStats: MongoDB and Amazon DocumentDB convert fractional decimal scales and scales "+
-			"beyond the int64 range differently; use an integer from 1 to %d", scale, int64(math.MaxInt64))
-}
-
-// decimalScale converts a decimal128 scale. It returns 0 for the values
-// that MongoDB and DocumentDB both reject (zero, negative values, NaN), and
-// an error for values that they convert differently (MongoDB rounds and
-// caps them, DocumentDB truncates them and rejects values beyond int64).
-func decimalScale(d bson.Decimal128) (int64, *mongoerr.Error) {
-	unsupported := unsupportedScale(d.String())
-	if d.IsNaN() || d.IsInf() < 0 {
-		return 0, nil
-	}
-	if d.IsInf() > 0 {
-		return 0, unsupported
-	}
-	coef, exp, _ := d.BigInt()
-	if coef.Sign() <= 0 {
-		return 0, nil
-	}
-	if exp > 19 { // at least 10^20: beyond int64
-		return 0, unsupported
-	}
-	pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(max(exp, -exp))), nil)
-	if exp >= 0 {
-		coef.Mul(coef, pow)
-	} else if _, rem := coef.QuoRem(coef, pow, new(big.Int)); rem.Sign() != 0 {
-		return 0, unsupported
-	}
-	if !coef.IsInt64() {
-		return 0, unsupported
-	}
-	return coef.Int64(), nil
+	return commandScale(cmd, dbStatsScaleRule)
 }
 
 // rollUpDBStats combines the successful dbStats replies of every shard (see

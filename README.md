@@ -14,7 +14,8 @@ databases such as Amazon DocumentDB. Client applications connect to it
 exactly as they would connect to `mongos`. It routes `find`, `aggregate`,
 `insert`, `update` and `delete` operations to one of several **independent
 replica sets** ("clusters"), selecting the cluster by **hashing a single
-shard-key field**, and combines `dbStats` over all of them.
+shard-key field**, and combines `dbStats`, `collStats` and `$collStats` over
+all of them.
 
 ```
                          ┌───────────────┐   cluster 1 (replica set) ← also holds every unsharded collection
@@ -26,8 +27,9 @@ shard-key field**, and combines `dbStats` over all of them.
 
 The design goal is **simple and predictable**. The topology is fixed. A
 sharded collection has exactly one shard-key field. Every operation is routed
-to one cluster or, for batched writes, split across clusters; `dbStats` is
-sent to every cluster and combined. Anything the
+to one cluster or, for batched writes, split across clusters; `dbStats`,
+and `collStats` and `$collStats` on sharded collections, are sent to every
+cluster and combined. Anything the
 shim cannot execute exactly is **rejected with a descriptive error** rather
 than approximated. Each error names the limitation and links to the issue
 that tracks it.
@@ -143,6 +145,7 @@ at startup.
 | `delete` | ✅ `q` must be exactly the shard-key equality. Ordered batches must target a single cluster ([#7](../../issues/7)). | ✅ |
 | `aggregate` (and so `countDocuments`) | ✅ The pipeline must **start with** `{$match: {key: v}}` or `{$match: {key: {$eq: v}}}`, exactly the `find` rule. Any later stages are fine, except those that read or write other collections. The result must fit in the first batch ([#2](../../issues/2)). See [Aggregations](#aggregations). | ✅ Any pipeline, except stages that read or write other collections. The result must fit in the first batch. |
 | `dbStats` (database statistics) | ✅ Sent to every cluster and combined into one reply, with a `shardedCollections` count. See [Database statistics](#database-statistics-dbstats). | |
+| `collStats`, `$collStats` (collection statistics) | ✅ Sent to every cluster: the reply holds the statistics of the whole collection and, under `shards`, every cluster's own. `$collStats` must be the only stage. See [Collection statistics](#collection-statistics-collstats-and-collstats). | ✅ Cluster 1's reply (`collStats` adds `sharded: false`). Any pipeline. |
 | `hello` / `isMaster`, `ping`, `buildInfo`, `whatsmyuri`, `endSessions` | answered by the shim | |
 | Shard-key equality plus other predicates | ❌ in `find` [#4](../../issues/4), in a leading `$match` [#5](../../issues/5) | n/a |
 | `$lookup`, `$graphLookup`, `$unionWith`, `$out`, `$merge`, change streams | ❌ They read or write other collections, which may be sharded or on another cluster. | ❌ |
@@ -220,7 +223,7 @@ offending connection.
 
 ### Duplicated fields
 
-A `find`, `aggregate`, `insert`, `update` or `delete`
+A `find`, `aggregate`, `insert`, `update`, `delete`, `dbStats` or `collStats`
 command that contains a top-level field twice, such as a second `filter` or
 `updates`, is rejected, and so is an update or delete statement with a field
 twice, such as a second `q`. MongoDB rejects these too, and the shim returns
@@ -232,7 +235,9 @@ could run with a filter or statements that were never checked
 sharded collection, or a replacement document, must contain the shard-key
 field exactly once. MongoDB stores both fields and matches the first value,
 but DocumentDB keeps only the last, so the document would land on the wrong
-cluster. Duplicated fields other than the shard key are left to the server.
+cluster. Duplicated fields other than the shard key are left to the server,
+except in a `$collStats` stage on a sharded collection, whose options the
+shim reads (see [Collection statistics](#collection-statistics-collstats-and-collstats)).
 
 ### Sessions, transactions and retryable writes
 
@@ -330,9 +335,12 @@ On a sharded collection, these are rejected before anything is sent:
   [#5](../../issues/5)), a non-equality operator such as `$in` or `$gte`, or
   an unsupported key type such as `null` (see [How routing works](#how-routing-works));
 - `collation`, for the reason given in [How routing works](#how-routing-works);
-- `$collStats`, `$indexStats`, `$planCacheStats`, `$listCatalog` and
+- `$indexStats`, `$planCacheStats`, `$listCatalog` and
   `$listSearchIndexes`, which would describe only one cluster's part of the
-  collection. The server already accepts them only as the first stage.
+  collection. The server already accepts them only as the first stage;
+- `$collStats` anywhere but as the only stage of the pipeline. Alone, it
+  runs on every cluster and returns the statistics of the whole collection
+  (see [Collection statistics](#collection-statistics-collstats-and-collstats)).
 
 An aggregate on an **unsharded** collection may use any pipeline, and runs on
 cluster 1, which holds the whole collection.
@@ -425,6 +433,124 @@ from one of them and `collections` can be off by one. Sharded
 collections are assumed to be ordinary collections, not views or time-series
 collections.
 
+### Collection statistics (collStats and $collStats)
+
+On an **unsharded** collection, `collStats` (also spelled `collstats`, as
+MongoDB accepts; DocumentDB rejects that spelling) and any pipeline with `$collStats` run on cluster 1, which
+holds the whole collection, and cluster 1's reply is relayed unchanged.
+`collStats` adds `sharded: false` before `ok`, as mongos does.
+
+On a **sharded** collection, both run on **every cluster in parallel**. The
+shim asks the clusters for unscaled values, and returns the statistics of
+the whole collection, rolled up from the clusters' as described below, and
+every cluster's own statistics, by cluster name:
+
+- **`collStats`**: the rolled-up fields, then `sharded: true`, then
+  `shards: {<cluster>: <that cluster's reply>}`, then `ok`. The entries
+  are the clusters' replies without `ok` and the fields that describe the
+  server (`$clusterTime`, `operationTime`, ...), the shape mongos uses.
+- **`$collStats`** returns a **single document**: `ns`, `host` (the shim's
+  host and port) and `localTime` (the shim's time), the rolled-up sections
+  that the stage asks for (`storageStats`, `count`, `latencyStats`,
+  `queryExecStats`), and `shards: {<cluster>: <that cluster's $collStats
+  document>}`. mongos returns one document per shard instead, but tools
+  such as Compass add up every document they receive, so returning the
+  per-cluster documents next to a rolled-up one would double their totals.
+  `$collStats` must be the **only stage** of the pipeline: anything after
+  it is rejected (`NotImplemented`), because the shim would have to run
+  those stages itself. Run them in the application, on the returned
+  document.
+
+**Scaling.** MongoDB truncates scaled sizes to integers (`size` 24400 with
+`scale: 1024` is `23`), and DocumentDB divides exactly (27200 is
+`26.5625`). Summing values that the clusters already scaled would lose
+precision on MongoDB, so the clusters are sent `scale: 1` and the shim
+scales the totals and each cluster's entry itself, the way that cluster
+does: integers are divided and truncated, and take the smallest integer
+type that holds them (int32, or int64 above 2<sup>31</sup>−1, as MongoDB
+reports its sizes), doubles are divided exactly, and DocumentDB's
+`$collStats` `totalSize` is the sum of the scaled `storageSize` and
+`totalIndexSize`, as DocumentDB computes it. Each entry under `shards` is
+therefore what the cluster itself returns for the client's scale.
+`scaleFactor` is the scale, and is reported only where the clusters report
+it (MongoDB's `collStats` and both servers' `$collStats`). The sizes are
+`size`, `storageSize`, `freeStorageSize`, `totalIndexSize`, `totalSize`,
+the `indexSizes` and DocumentDB's `storageSizeStats`, and, in the entries
+only, MongoDB's `maxSize` of capped collections. A fractional double scale
+is truncated, as both servers do. As for `dbStats`, the shim rejects
+(`NotImplemented`) the scales that the servers convert differently:
+fractional decimals, and scales above 2<sup>31</sup>−1, which MongoDB caps
+at 2<sup>31</sup>−1 for these commands while DocumentDB divides by them
+(and, in `$collStats`, reports a wrapped `scaleFactor`). In `$collStats`,
+`storageStats.scale` can't be a decimal at all, because DocumentDB rejects
+every decimal there. A scale that both servers reject (below 1, NaN, not a
+number) and `null` are forwarded unchanged.
+
+**Roll-up rules.** A field is rolled up only if it has a rule; fields
+without one are left out of the rolled-up part, as mongos does, and are
+still in every cluster's entry. Fields keep the clusters' types: an int32
+sum that overflows becomes an int64, and an int64 sum that overflows a
+double.
+
+| Fields | Rolled-up value |
+|---|---|
+| `count`, `numOrphanDocs`, DocumentDB's `collScans`, `idxScans`, `opCounter.*`, `gcRuntimeStats.numRuns`, `cacheStats.*Blks*`, `compression.compressor_stats.{input_bytes, output_bytes, compression_operations}`, `unusedStorageSize.unusedBytes` and `unusedStorageSize.storageSegmentBase.unusedBytes`, `documentFragmentStats.storageSegmentBase.*Count` and `*Bytes`; `$collStats`'s `count`, `latencyStats.<category>.{latency, ops, queryableEncryptionLatencyMicros}`, `queryExecStats.collectionScans.*`, `queryExecStats.idxScans` and `queryExecStats.opCounter.*` | the sum over the clusters that report the field |
+| `size`, `storageSize`, `freeStorageSize`, `totalIndexSize`, `totalSize`, `indexSizes.<index>` (per index name), `storageSizeStats.*` | the unscaled sum, scaled (see above) |
+| `avgObjSize` | `size / count` of the unscaled sums, never scaled: truncated for MongoDB's integer, exact for DocumentDB's double; 0 without documents |
+| `nindexes` | the number of distinct index names in the clusters' `indexSizes` |
+| `capped` | `true` only if every cluster that reports it says `true` |
+| `cacheStats.collHitRatio`, `idxHitRatio` | 100 × hits / (hits + reads) of the sums, or 0 |
+| `compression.compressor_stats.compression_ratio` | `input_bytes / output_bytes` of the sums, or 1 without output, as DocumentDB reports it |
+| `unusedStorageSize.unusedPercent` | 100 × `unusedBytes` / `storageSize` of the sums, or 0 |
+| `documentFragmentStats.storageSegmentBase.deadDocFragmentsPercent` | 100 × dead / total fragments of the sums, or 0 |
+| `latencyStats.<category>.histogram` | the clusters' histograms merged: counts summed per `micros` bucket, in ascending `micros` |
+| `ns`, `lastReset` (also in `queryExecStats`), `compression.{enable, threshold, algorithm, usingDictionary}`, `MVCCIdStats.*`, `documentFragmentStats.combinedStatsAvailability` and `storageSegmentBase.statsAvailability` | the value, if every cluster that reports the enclosing document reports the same; otherwise only in the entries. DocumentDB's `lastReset` is the time of the call, so it is practically always left out. |
+| `scaleFactor` | the scale |
+| `wiredTiger`, `indexDetails`, `indexBuilds`, `max`, `maxSize`, `unusedStorageSize.storageSegmentBase.unusedPercent`, and anything else | only in the entries |
+
+The ratios are computed exactly from the sums. DocumentDB rounds its own
+to a few decimals (and its `storageSegmentBase.unusedPercent` follows a
+rule that the other fields don't reveal, which is why it isn't rolled up),
+so a ratio rolled up from a single cluster can differ from that cluster's
+in the last digits. The rolled-up fields are in the order of the cluster
+reply with the most fields, with fields that only other clusters return
+after the fields they follow there. MongoDB's `$collStats` document
+contains `ns` twice when it reports `latencyStats` (once before
+`latencyStats`); the rolled-up document contains `ns` once, at the start,
+and the entries are left as the clusters return them, with `ns` twice.
+
+**Clusters without the collection.** A sharded collection exists only on
+the clusters that a document was ever routed to. A cluster without it
+contributes nothing and doesn't fail the command: DocumentDB's `collStats`
+reports `Collection not found` (code 10) and its `$collStats` returns no
+document, and the cluster's entry is an empty document; MongoDB's
+`collStats` reports zeros, which are its entry, and its `$collStats` with
+`storageStats`, `count` or `queryExecStats` fails with `NamespaceNotFound`
+(26), and the entry is an empty document (such a cluster's `latencyStats`
+aren't counted either). If every cluster reports that the collection
+doesn't exist, the reply is cluster 1's, exactly as one server would reply:
+an error or an empty result. (MongoDB's `collStats` reports zeros instead,
+which are rolled up as usual.)
+
+**Errors.** As for `dbStats`, if cluster 1 rejects the command (an invalid
+option or scale, a view, DocumentDB's lack of `latencyStats`), its error is
+relayed unchanged; an error from another cluster, or a cluster that can't
+be reached, fails the command with that cluster's error prefixed with the
+cluster name. The reserved `shardshim_meta` database, database names that
+differ only in case from one holding sharded collections, and a field
+given twice are rejected before anything is sent: a top-level field of
+`collStats`, and on sharded collections a field of the `$collStats`
+specification or of its `storageStats`, `latencyStats`, `count` or
+`queryExecStats` document, with MongoDB's `IDLDuplicateField` error
+(DocumentDB would use one of the copies). Sharded collections are assumed
+to be collections that exist on every cluster under the same name, not
+views; capped collections can't be sharded in MongoDB, so `max` and
+`maxSize` aren't rolled up.
+
+The clusters are read at about the same time, not at one instant, and
+statistics such as cache counters and latencies change with every
+command, including the statistics commands themselves.
+
 ### Timeouts
 
 `maxTimeMS` from the client, including the one drivers derive from context
@@ -454,11 +580,11 @@ cluster name prepended where several clusters are involved.
 |---|---|---|
 | 59 | CommandNotFound | Command not implemented by the shim |
 | 115 | CommandNotSupported | index commands, cursors, transactions, authentication |
-| 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates, rejected aggregation stages, `explain`, database-level aggregations, `dbStats` scales that are fractional decimals or 2<sup>63</sup> or more |
+| 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates, rejected aggregation stages, stages after `$collStats` on sharded collections, `explain`, database-level aggregations, `dbStats` scales that are fractional decimals or 2<sup>63</sup> or more, `collStats` scales that are fractional decimals or above 2<sup>31</sup>−1, and `$collStats` scales that are decimals or above 2<sup>31</sup>−1 |
 | 61 | ShardKeyNotFound | A filter without shard-key equality, an aggregation on a sharded collection that doesn't start with a shard-key `$match`, or a document without the shard key |
 | 66 | ImmutableField | An update would change or remove the shard key |
 | 2 | BadValue | Unsupported shard-key value type, or a document that contains the shard-key field more than once |
-| 40413 | IDLDuplicateField | A command or an update/delete statement that contains a field twice, with MongoDB's error message |
+| 40413 | IDLDuplicateField | A command, an update/delete statement or a `$collStats` specification on a sharded collection that contains a field twice, with MongoDB's error message |
 | 72 | InvalidOptions | `lsid` / `txnNumber`, empty or oversized batches |
 | 73 | InvalidNamespace | Access to the reserved `shardshim_meta` database, or a database name that differs only in case from one holding sharded collections |
 | 6 / 89 | HostUnreachable / NetworkTimeout | A cluster is unreachable or failing over, or `backendTimeout` expired |
@@ -556,7 +682,15 @@ The suite has **100% statement coverage** of every package, measured with
   context deadlines. Aggregations are compared with the same pipeline run
   directly on the owning cluster, while decoy documents planted on the other
   clusters prove that the shim reads only the owner. `dbStats` is compared
-  with every cluster's own `dbStats`, read directly.
+  with every cluster's own `dbStats`, read directly. `collStats` and
+  `$collStats`, with every option and several scales, are compared with
+  every cluster's own statistics for the same scale, read directly just
+  before and after (values that change in between, such as cache counters,
+  must lie between the two readings), on sharded collections that exist on
+  every cluster, on some, and on none, and on unsharded collections. Their
+  rolled-up values are checked against the per-cluster entries by
+  `internal/testutil/statscheck`, an implementation of the roll-up rules
+  that is independent of the shim's.
 - **Differential tests** (`test/differential`) run every supported operation
   both through the shim and against a single unsharded MongoDB, and compare
   the results (see below).
@@ -646,6 +780,18 @@ The suites cover every command the shim handles:
   own `dbStats` (with a small tolerance for `fsUsedSize`, which changes with
   any disk write), and that the fields, their order and their types are the
   reference's plus `shardedCollections`;
+- `collStats` and `$collStats`: sharded collections on every cluster and on
+  some, a configured sharded collection that doesn't exist, an unsharded
+  one, every `$collStats` option, the scale forms, the lower-case name, and
+  relayed errors (invalid scales and options, views). Storage sizes depend
+  on how the data is spread, so a dedicated comparison checks that `count`,
+  `size`, `avgObjSize`, `numOrphanDocs`, `nindexes`, `capped`,
+  `scaleFactor`, the index names in `indexSizes` and `ns` equal the
+  reference's, with their types, that the fields are the reference's in
+  its order without the engine internals (`wiredTiger`, `indexDetails`,
+  `indexBuilds`) and DocumentDB's per-call `lastReset`, and that every
+  other value is the roll-up of the per-cluster entries under `shards`
+  (`internal/testutil/statscheck`);
 - the driver's CRUD, `Aggregate`, `CountDocuments` and `BulkWrite` APIs.
 
 Harness self-tests create divergences behind the harness's back and check
@@ -692,6 +838,11 @@ cover:
 - `dbStats` options that DocumentDB doesn't check (unknown fields, a
   non-boolean `freeStorage`) or rejects with other codes (a `null` or
   string `scale`);
+- `collStats` and `$collStats`: DocumentDB's `Collection not found` (10)
+  for a missing collection, its error for views (167), the unknown fields
+  it ignores, the string scale it rejects with another code, its lack of
+  `latencyStats` (51079), and the lower-case `collstats`, which it doesn't
+  know;
 - commands with duplicated fields, which DocumentDB accepts and the shim
   rejects as MongoDB does. `TestDuplicatedFields` skips itself on
   DocumentDB, and `test/e2e` checks that the shim rejects them in front of
@@ -701,9 +852,10 @@ On 2026-12-21 the whole suite passed against DocumentDB 8.0.3 (4 clusters,
 each a single db.r8g.large instance, 3 behind the shim and 1 as the
 reference), with no differences between the shim and the reference. On
 2026-12-28 it passed again, including the aggregation tests, and later that
-day the `dbStats` tests, with 3 clusters behind the shim. For those runs the
-reference was a separately named database on the first cluster, not a
-fourth cluster.
+day the `dbStats` tests, and then the `collStats` tests (53 tests passed,
+`TestDuplicatedFields` skipped itself), with 3 clusters behind the shim.
+For those runs the reference was a separately named database on the first
+cluster, not a fourth cluster.
 
 **Intentional differences** between the shim and a single server, which
 aren't compared:
@@ -722,6 +874,10 @@ aren't compared:
   when it compares replies);
 - `dbStats` storage sizes, `indexes` and `fs*` sizes, which are checked
   against the sum of the clusters instead (see above);
+- `collStats` and `$collStats` storage sizes, counters and the per-cluster
+  `shards` entries, which are checked against the roll-up rules instead,
+  and the `sharded`, `shards`, `host` and `localTime` fields that the shim
+  adds or sets (see above);
 - `_id` uniqueness across clusters when `_id` isn't the shard key (see
   [Indexes](#indexes)), so test data uses distinct `_id`s;
 - documents that contain the shard-key field twice, which MongoDB stores and
@@ -962,11 +1118,12 @@ cmd/shimbench        load generator used for the performance tests
 cmd/shimverify       load verification: concurrent workload checked against a model and a reference
 internal/wire        OP_MSG / OP_QUERY / OP_REPLY framing
 internal/shardkey    canonicalization, hashing, filter/update rules
-internal/router      command dispatch, handshake, write splitting & reply merging, dbStats roll-up
+internal/router      command dispatch, handshake, write splitting & reply merging, dbStats and collStats roll-ups
 internal/backend     cluster connections (official Go driver), topology markers
 internal/server      TCP server, connection loop, graceful shutdown
 internal/config      JSON configuration
 internal/testutil    starts throw-away mongod replica sets and standalones for tests
+internal/testutil/statscheck  the collStats roll-up rules, implemented independently, for the tests
 test/e2e             end-to-end tests with a real driver
 test/differential    differential tests: shim vs. one unsharded MongoDB
 scripts/             scaling benchmark, coverage gate, mongod installer
@@ -983,7 +1140,6 @@ These are tracked as GitHub issues:
 - [#6](../../issues/6) Ordered batch inserts spanning clusters
 - [#7](../../issues/7) Ordered batch updates, upserts and deletes spanning clusters
 - [#8](../../issues/8) Creating and dropping indexes through the shim
-- [#17](../../issues/17) `collStats` and `$collStats` on sharded collections, rolled up and per cluster
 - [#18](../../issues/18) `listIndexes` and `$indexStats` on sharded collections, rolled up and per cluster
 
 ## License

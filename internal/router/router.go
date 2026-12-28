@@ -71,6 +71,10 @@ type Options struct {
 	MaxBatchBytes int
 	// Now returns the current time; defaults to time.Now.
 	Now func() time.Time
+	// Host is reported as the host of the documents that $collStats
+	// returns for sharded collections, which combine every shard's
+	// statistics; defaults to "shardshim".
+	Host string
 }
 
 // Router routes client commands to shards.
@@ -110,6 +114,9 @@ func New(shards []Backend, opts Options) *Router {
 	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = time.Minute
+	}
+	if opts.Host == "" {
+		opts.Host = "shardshim"
 	}
 	dbs := map[string]string{strings.ToLower(ReservedDatabase): ReservedDatabase}
 	for ns := range opts.ShardKeys {
@@ -175,7 +182,7 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 	}
 
 	switch name {
-	case "find", "aggregate", "insert", "update", "delete", "dbStats", "dbstats":
+	case "find", "aggregate", "insert", "update", "delete", "dbStats", "dbstats", "collStats", "collstats":
 		if err := r.checkDatabase(db); err != nil {
 			return nil, err
 		}
@@ -212,6 +219,8 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 		return r.aggregate(ctx, db, cmd)
 	case "dbStats", "dbstats":
 		return r.dbStats(ctx, db, cmd)
+	case "collStats", "collstats":
+		return r.collStats(ctx, db, cmd)
 	case "createIndexes", "dropIndexes":
 		return nil, mongoerr.Unsupported(mongoerr.CodeCommandNotSupported, mongoerr.IssueIndexes,
 			"creating or dropping indexes (%s); create or drop the index directly on every shard for sharded "+
@@ -227,8 +236,8 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 				"authenticates to the shards with the credentials in its configuration file", name)
 	}
 	return nil, mongoerr.New(mongoerr.CodeCommandNotFound,
-		"no such command: '%s'. shardshim v1 supports: find, aggregate, insert, update, delete, dbStats, hello, "+
-			"isMaster, ping, buildInfo, whatsmyuri, endSessions", name)
+		"no such command: '%s'. shardshim v1 supports: find, aggregate, insert, update, delete, dbStats, "+
+			"collStats, hello, isMaster, ping, buildInfo, whatsmyuri, endSessions", name)
 }
 
 // checkDuplicates rejects a command routed to a shard that contains a
@@ -244,8 +253,10 @@ func checkDuplicates(cmd bsoncore.Document, name string) *mongoerr.Error {
 	switch name {
 	case "find":
 		name = "FindCommandRequest" // MongoDB's name for the find command in this error
-	case "dbstats":
-		name = "dbStats" // MongoDB names the command dbStats in this error, whatever the spelling
+	case "dbstats", "collstats":
+		// MongoDB names the command dbStats or collStats in this error,
+		// whatever the spelling.
+		name = strings.Replace(name, "stats", "Stats", 1)
 	}
 	return duplicateError(name + "." + key)
 }
@@ -480,15 +491,21 @@ func (r *Router) cursorCommand(ctx context.Context, db, ns string, shard int, cm
 	b := r.shards[shard]
 	reply, ferr := b.Find(ctx, db, ns, forwardable(cmd), rp)
 	if errors.Is(ferr, ErrCursorNotExhausted) {
-		return nil, mongoerr.Unsupported(mongoerr.CodeNotImplemented, mongoerr.IssueCursors,
-			"results that do not fit in a single batch: the %s on %s returned more documents than the first "+
-				"batch holds (101 documents by default, at most 16 MiB), so the shim closed the cursor. To "+
-				"return the entire result in the first batch, %s large enough", what, ns, fix)
+		return nil, cursorNotExhausted(what, ns, fix)
 	}
 	if ferr != nil {
 		return nil, r.transportError(ctx, b, ferr)
 	}
 	return relay(b, reply), nil
+}
+
+// cursorNotExhausted is the error for a result that does not fit in the
+// first batch (see cursorCommand).
+func cursorNotExhausted(what, ns, fix string) *mongoerr.Error {
+	return mongoerr.Unsupported(mongoerr.CodeNotImplemented, mongoerr.IssueCursors,
+		"results that do not fit in a single batch: the %s on %s returned more documents than the first "+
+			"batch holds (101 documents by default, at most 16 MiB), so the shim closed the cursor. To "+
+			"return the entire result in the first batch, %s large enough", what, ns, fix)
 }
 
 // errBackendTimeout is the cancellation cause of contexts whose
