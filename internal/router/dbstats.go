@@ -148,12 +148,13 @@ func countCollections(reply bsoncore.Document, names []string) int64 {
 // to the shards. The shards compute unscaled values, which are summed and
 // then scaled, exactly as one server scales its own totals: a valid scale
 // is replaced with 1. MongoDB and Amazon DocumentDB both truncate a
-// fractional double scale towards zero and cap it at the largest int64.
-// A scale that both reject (below 1, NaN, or not a number) and null (which
-// MongoDB ignores and DocumentDB rejects) are forwarded unchanged, so that
-// the shards report their own error; the returned scale is then 0. The two
-// servers convert fractional and out-of-range decimal scales differently,
-// so those are rejected.
+// fractional double scale towards zero. A scale that both reject (below 1,
+// NaN, or not a number) and null (which MongoDB ignores and DocumentDB
+// rejects) are forwarded unchanged, so that the shards report their own
+// error; the returned scale is then 0. Scales whose conversion differs
+// between the servers are rejected: fractional decimals, and values beyond
+// the int64 range, whose conversion even depends on the processor MongoDB
+// runs on (on x86-64 a double of 2^63 or more becomes the smallest int64).
 func dbStatsScale(cmd bsoncore.Document) (int64, bsoncore.Document, *mongoerr.Error) {
 	cmd = forwardable(cmd)
 	v, ok := bsonutil.Lookup(cmd, "scale")
@@ -167,7 +168,7 @@ func dbStatsScale(cmd bsoncore.Document) (int64, bsoncore.Document, *mongoerr.Er
 	case bsoncore.TypeDouble:
 		switch f := v.Double(); {
 		case f >= math.MaxInt64: // also +Inf; float64(MaxInt64) is 2^63
-			scale = math.MaxInt64
+			return 0, nil, unsupportedScale(strconv.FormatFloat(f, 'g', -1, 64))
 		case f >= 1:
 			scale = int64(f)
 		}
@@ -193,14 +194,20 @@ func dbStatsScale(cmd bsoncore.Document) (int64, bsoncore.Document, *mongoerr.Er
 	return scale, bsonutil.EndDocument(out, idx), nil
 }
 
+// unsupportedScale is the error for a dbStats scale that MongoDB and
+// DocumentDB convert differently.
+func unsupportedScale(scale string) *mongoerr.Error {
+	return mongoerr.Unsupported(mongoerr.CodeNotImplemented, 0,
+		"a scale of %s in dbStats: MongoDB and Amazon DocumentDB convert fractional decimal scales and scales "+
+			"beyond the int64 range differently; use an integer from 1 to %d", scale, int64(math.MaxInt64))
+}
+
 // decimalScale converts a decimal128 scale. It returns 0 for the values
 // that MongoDB and DocumentDB both reject (zero, negative values, NaN), and
 // an error for values that they convert differently (MongoDB rounds and
 // caps them, DocumentDB truncates them and rejects values beyond int64).
 func decimalScale(d bson.Decimal128) (int64, *mongoerr.Error) {
-	unsupported := mongoerr.Unsupported(mongoerr.CodeNotImplemented, 0,
-		"a decimal scale of %s in dbStats: MongoDB and Amazon DocumentDB convert fractional and out-of-range "+
-			"decimal scales differently; use an integer from 1 to %d", d, int64(math.MaxInt64))
+	unsupported := unsupportedScale(d.String())
 	if d.IsNaN() || d.IsInf() < 0 {
 		return 0, nil
 	}

@@ -398,11 +398,12 @@ breakdown: run `dbStats` directly on a cluster for its own figures.
 1`), and the sums are divided by the client's `scale` once, exactly as one
 server divides its own totals. So `dataSize` and `avgObjSize` equal those of
 one unsharded server holding the same documents. A fractional double scale
-is truncated (`2.5` means 2) and one beyond the int64 range means the largest
-int64, as both MongoDB and DocumentDB do. Decimal scales must be integers
-from 1 to 2<sup>63</sup>−1: MongoDB rounds fractional decimals while
-DocumentDB truncates them, so the shim rejects them (`NotImplemented`). A
-scale below 1, NaN, a non-number or `null` (which MongoDB ignores and
+is truncated (`2.5` means 2), as both MongoDB and DocumentDB do. The shim
+rejects (`NotImplemented`) the scales that the servers convert differently:
+fractional decimals, which MongoDB rounds and DocumentDB truncates, and
+scales of 2<sup>63</sup> or more, which DocumentDB caps or rejects, and
+which MongoDB caps on ARM processors but turns into a negative scale on
+x86-64. Use an integer from 1 to 2<sup>63</sup>−1. A scale below 1, NaN, a non-number or `null` (which MongoDB ignores and
 DocumentDB rejects) is forwarded unchanged, so the clusters report their own
 error.
 
@@ -449,7 +450,7 @@ cluster name prepended where several clusters are involved.
 |---|---|---|
 | 59 | CommandNotFound | Command not implemented by the shim |
 | 115 | CommandNotSupported | index commands, cursors, transactions, authentication |
-| 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates, rejected aggregation stages, `explain`, database-level aggregations, fractional or out-of-range decimal `dbStats` scales |
+| 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates, rejected aggregation stages, `explain`, database-level aggregations, `dbStats` scales that are fractional decimals or 2<sup>63</sup> or more |
 | 61 | ShardKeyNotFound | A filter without shard-key equality, an aggregation on a sharded collection that doesn't start with a shard-key `$match`, or a document without the shard key |
 | 66 | ImmutableField | An update would change or remove the shard key |
 | 2 | BadValue | Unsupported shard-key value type, or a document that contains the shard-key field more than once |

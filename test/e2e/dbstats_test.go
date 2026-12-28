@@ -305,7 +305,10 @@ func TestDBStatsRejections(t *testing.T) {
 		mongoerr.CodeIDLDuplicateField, "BSON field 'dbStats.freeStorage' is a duplicate field")
 	// MongoDB rounds fractional decimals, DocumentDB truncates them.
 	requireCode(t, run(e.db, bson.D{{Key: "dbStats", Value: 1}, {Key: "scale", Value: decimal128(t, "1024.5")}}),
-		mongoerr.CodeNotImplemented, "a decimal scale of 1024.5 in dbStats")
+		mongoerr.CodeNotImplemented, "a scale of 1024.5 in dbStats")
+	// Beyond int64, MongoDB's conversion depends on the processor.
+	requireCode(t, run(e.db, bson.D{{Key: "dbStats", Value: 1}, {Key: "scale", Value: 1e300}}),
+		mongoerr.CodeNotImplemented, "a scale of 1e+300 in dbStats")
 	// Option errors come from cluster 1, unchanged.
 	err := run(e.db, bson.D{{Key: "dbStats", Value: 1}, {Key: "scale", Value: 0}})
 	msg := "Scale factor must be greater than zero"

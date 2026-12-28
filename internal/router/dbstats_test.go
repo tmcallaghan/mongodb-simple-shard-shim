@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -218,7 +219,6 @@ func TestDBStatsScaleValues(t *testing.T) {
 		want  int64 // 0: forwarded unchanged
 	}{
 		{int32(1), 1}, {int32(1024), 1024}, {int64(1) << 40, 1 << 40}, {1024.0, 1024}, {1.5, 1}, {3.99, 3},
-		{1e300, math.MaxInt64}, {9223372036854775808.0, math.MaxInt64}, {math.Inf(1), math.MaxInt64},
 		{9223372036854774784.0, 9223372036854774784}, // the largest double below 2^63
 		{dec("1024"), 1024}, {dec("1024.000"), 1024}, {dec("1E+3"), 1000}, {dec("9223372036854775807"), math.MaxInt64},
 		{int32(0), 0}, {int64(-1), 0}, {0.99, 0}, {-1.5, 0}, {math.NaN(), 0}, {math.Inf(-1), 0}, {math.Copysign(0, -1), 0},
@@ -245,8 +245,17 @@ func TestDBStatsScaleValues(t *testing.T) {
 	for _, s := range []string{"1.5", "0.999", "1E-6000", "1E+19", "9223372036854775808", "1E+20", "1E+6000", "Infinity"} {
 		cmd := mustDoc(bson.D{{Key: "dbStats", Value: 1}, {Key: "scale", Value: dec(s)}})
 		if _, _, err := dbStatsScale(cmd); err == nil || err.Code != mongoerr.CodeNotImplemented ||
-			!strings.Contains(err.Message, "a decimal scale of "+dec(s).String()+" in dbStats") {
+			!strings.Contains(err.Message, "a scale of "+dec(s).String()+" in dbStats") {
 			t.Errorf("decimal scale %s: %v", s, err)
+		}
+	}
+	for _, f := range []float64{9223372036854775808.0, 1e300, math.Inf(1)} {
+		cmd := mustDoc(bson.D{{Key: "dbStats", Value: 1}, {Key: "scale", Value: f}})
+		want := "shardshim v1 does not support a scale of " + strconv.FormatFloat(f, 'g', -1, 64) + " in dbStats: MongoDB and " +
+			"Amazon DocumentDB convert fractional decimal scales and scales beyond the int64 range differently; use an " +
+			"integer from 1 to 9223372036854775807"
+		if _, _, err := dbStatsScale(cmd); err == nil || err.Code != mongoerr.CodeNotImplemented || err.Message != want {
+			t.Errorf("double scale %v: %v", f, err)
 		}
 	}
 	h := newHarness(t)

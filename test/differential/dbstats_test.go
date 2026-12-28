@@ -284,7 +284,6 @@ func TestDBStats(t *testing.T) {
 		{"scale 3", with(e("scale", 3)), 3, nil},
 		{"fractional scale", with(e("scale", 7.9)), 7, nil},
 		{"huge scale", with(e("scale", int64(1)<<40)), 1 << 40, nil},
-		{"scale beyond int64", with(e("scale", 1e300)), math.MaxInt64, nil},
 		{"decimal scale", with(e("scale", decimal(t, "1024"))), 1024, nil},
 		{"freeStorage", with(e("freeStorage", 1)), 1, nil},
 		{"freeStorage true and scale", with(e("freeStorage", true), e("scale", 1024)), 1024, nil},
