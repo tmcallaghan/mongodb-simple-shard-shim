@@ -61,6 +61,10 @@ type Options struct {
 	ShardKeys map[string]string
 	// Timeout bounds the backend work for a single client command.
 	Timeout time.Duration
+	// IndexBuildTimeout bounds the backend work for a single createIndexes
+	// command, unless the command sets maxTimeMS; defaults to
+	// DefaultIndexBuildTimeout.
+	IndexBuildTimeout time.Duration
 	// Logger receives diagnostic logs.
 	Logger *slog.Logger
 	// Version is the shim version reported in buildInfo.
@@ -114,6 +118,9 @@ func New(shards []Backend, opts Options) *Router {
 	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = time.Minute
+	}
+	if opts.IndexBuildTimeout <= 0 {
+		opts.IndexBuildTimeout = DefaultIndexBuildTimeout
 	}
 	if opts.Host == "" {
 		opts.Host = "shardshim"
@@ -182,7 +189,8 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 	}
 
 	switch name {
-	case "find", "aggregate", "insert", "update", "delete", "dbStats", "dbstats", "collStats", "collstats", "listIndexes":
+	case "find", "aggregate", "insert", "update", "delete", "dbStats", "dbstats", "collStats", "collstats", "listIndexes",
+		"createIndexes", "dropIndexes":
 		if err := r.checkDatabase(db); err != nil {
 			return nil, err
 		}
@@ -223,10 +231,10 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 		return r.collStats(ctx, db, cmd)
 	case "listIndexes":
 		return r.listIndexes(ctx, db, cmd)
-	case "createIndexes", "dropIndexes":
-		return nil, mongoerr.Unsupported(mongoerr.CodeCommandNotSupported, mongoerr.IssueIndexes,
-			"creating or dropping indexes (%s); create or drop the index directly on every shard for sharded "+
-				"collections, or on the first shard for unsharded collections", name)
+	case "createIndexes":
+		return r.createIndexes(ctx, db, cmd)
+	case "dropIndexes":
+		return r.dropIndexes(ctx, db, cmd)
 	case "getMore", "killCursors":
 		return nil, mongoerr.Unsupported(mongoerr.CodeCommandNotSupported, mongoerr.IssueCursors,
 			"cursors (%s); every find must return its complete result in the first batch", name)
@@ -239,7 +247,7 @@ func (r *Router) handle(ctx context.Context, req Request) (bsoncore.Document, *m
 	}
 	return nil, mongoerr.New(mongoerr.CodeCommandNotFound,
 		"no such command: '%s'. shardshim v1 supports: find, aggregate, insert, update, delete, dbStats, "+
-			"collStats, listIndexes, hello, isMaster, ping, buildInfo, whatsmyuri, endSessions", name)
+			"collStats, listIndexes, createIndexes, dropIndexes, hello, isMaster, ping, buildInfo, whatsmyuri, endSessions", name)
 }
 
 // checkDuplicates rejects a command routed to a shard that contains a
@@ -510,31 +518,47 @@ func cursorNotExhausted(what, ns, fix string) *mongoerr.Error {
 			"return the entire result in the first batch, %s large enough", what, ns, fix)
 }
 
-// errBackendTimeout is the cancellation cause of contexts whose
-// Options.Timeout expired.
-var errBackendTimeout = errors.New("backend timeout")
+// backendTimeout is the cancellation cause of a context whose timeout for
+// backend work expired. It describes the timeout, for error messages.
+type backendTimeout struct{ what string }
+
+func (t *backendTimeout) Error() string { return t.what }
 
 // backendContext returns a context for backend work that is cancelled after
-// Options.Timeout. It deliberately has no deadline: given a deadline, the
-// driver talking to the shard would add its own maxTimeMS to every command,
-// duplicating the maxTimeMS that the client's driver may already have set
-// (which the shard rejects). The client's maxTimeMS is forwarded unchanged
-// and enforced by the shard.
+// Options.Timeout (see timeoutContext).
 func (r *Router) backendContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return timeoutContext(ctx, r.opts.Timeout, "backend timeout of "+r.opts.Timeout.String())
+}
+
+// timeoutContext returns a context for backend work that is cancelled
+// after d, with a *backendTimeout cause that describes the timeout as what.
+// It deliberately has no deadline: given a deadline, the driver talking to
+// the shard would add its own maxTimeMS to every command, duplicating the
+// maxTimeMS that the client's driver may already have set (which the shard
+// rejects). The client's maxTimeMS is forwarded unchanged and enforced by
+// the shard.
+func timeoutContext(ctx context.Context, d time.Duration, what string) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancelCause(ctx)
-	timer := time.AfterFunc(r.opts.Timeout, func() { cancel(errBackendTimeout) })
+	timer := time.AfterFunc(d, func() { cancel(&backendTimeout{what: what}) })
 	return ctx, func() {
 		timer.Stop()
 		cancel(context.Canceled)
 	}
 }
 
+// timedOut reports whether ctx was cancelled because its timeout for
+// backend work expired (see timeoutContext).
+func timedOut(ctx context.Context) bool {
+	var t *backendTimeout
+	return errors.As(context.Cause(ctx), &t)
+}
+
 // transportError converts an error from a backend into a *mongoerr.Error
 // whose message names the shard.
 func (r *Router) transportError(ctx context.Context, b Backend, err error) *mongoerr.Error {
-	if errors.Is(context.Cause(ctx), errBackendTimeout) {
-		return mongoerr.New(mongoerr.CodeNetworkTimeout, "shard %s: no reply within the backend timeout of %s",
-			b.Name(), r.opts.Timeout)
+	var t *backendTimeout
+	if errors.As(context.Cause(ctx), &t) {
+		return mongoerr.New(mongoerr.CodeNetworkTimeout, "shard %s: no reply within the %s", b.Name(), t.what)
 	}
 	var me *mongoerr.Error
 	if errors.As(err, &me) {

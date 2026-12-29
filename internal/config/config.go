@@ -49,9 +49,17 @@ const (
 	DefaultBackendTimeout       = 60 * time.Second
 	DefaultShutdownTimeout      = 30 * time.Second
 	DefaultConnectTimeout       = 30 * time.Second
-	DefaultLogLevel             = "info"
-	DefaultLogFormat            = "text"
+	// DefaultIndexBuildTimeout is the default of indexBuildTimeout, in
+	// seconds (3 hours).
+	DefaultIndexBuildTimeout = 10800
+	DefaultLogLevel          = "info"
+	DefaultLogFormat         = "text"
 )
+
+// MaxIndexBuildTimeout is the largest indexBuildTimeout, in seconds: the
+// largest maxTimeMS that MongoDB accepts (2147483647 ms, about 24.8 days),
+// rounded down.
+const MaxIndexBuildTimeout = 2147483
 
 // Duration is a time.Duration written in JSON as a Go duration string such
 // as "30s" or "1m30s".
@@ -90,6 +98,9 @@ type Config struct {
 	MaxClientConnections int `json:"maxClientConnections"`
 	// BackendTimeout bounds the backend work for a single client command.
 	BackendTimeout Duration `json:"backendTimeout"`
+	// IndexBuildTimeout bounds the backend work for a single createIndexes
+	// command, in seconds. A client's maxTimeMS overrides it.
+	IndexBuildTimeout int `json:"indexBuildTimeout"`
 	// ConnectTimeout bounds connecting to every cluster at startup.
 	ConnectTimeout Duration `json:"connectTimeout"`
 	// ShutdownTimeout bounds how long in-flight requests may run after a
@@ -193,6 +204,9 @@ func (c *Config) applyDefaults() {
 	if c.BackendTimeout == 0 {
 		c.BackendTimeout = Duration(DefaultBackendTimeout)
 	}
+	if c.IndexBuildTimeout == 0 {
+		c.IndexBuildTimeout = DefaultIndexBuildTimeout
+	}
 	if c.ConnectTimeout == 0 {
 		c.ConnectTimeout = Duration(DefaultConnectTimeout)
 	}
@@ -252,6 +266,9 @@ func (c *Config) validate() error {
 		if d.v < 0 {
 			add("%s must be positive", d.name)
 		}
+	}
+	if c.IndexBuildTimeout < 0 || c.IndexBuildTimeout > MaxIndexBuildTimeout {
+		add("indexBuildTimeout must be a number of seconds from 1 to %d", MaxIndexBuildTimeout)
 	}
 	if _, err := c.SlogLevel(); err != nil {
 		add("%v", err)
@@ -343,6 +360,11 @@ func (c *Config) poolWarnings() []string {
 		}
 	}
 	return out
+}
+
+// IndexBuildDuration returns indexBuildTimeout as a duration.
+func (c *Config) IndexBuildDuration() time.Duration {
+	return time.Duration(c.IndexBuildTimeout) * time.Second
 }
 
 // Shards returns the clusters in order, with the credentials from the

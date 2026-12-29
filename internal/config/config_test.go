@@ -38,6 +38,7 @@ const full = `{
   "listen": "0.0.0.0:27018",
   "maxClientConnections": 50,
   "backendTimeout": "5s",
+  "indexBuildTimeout": 600,
   "connectTimeout": "7s",
   "shutdownTimeout": "1m30s",
   "verifyTopology": false,
@@ -51,7 +52,7 @@ func TestParseFull(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Listen != "0.0.0.0:27018" || c.MaxClientConnections != 50 || len(c.Warnings) != 0 || time.Duration(c.BackendTimeout) != 5*time.Second ||
-		time.Duration(c.ConnectTimeout) != 7*time.Second || time.Duration(c.ShutdownTimeout) != 90*time.Second ||
+		c.IndexBuildTimeout != 600 || c.IndexBuildDuration() != 10*time.Minute || time.Duration(c.ConnectTimeout) != 7*time.Second || time.Duration(c.ShutdownTimeout) != 90*time.Second ||
 		*c.VerifyTopology || c.LogFormat != "json" {
 		t.Fatalf("unexpected config %+v", c)
 	}
@@ -81,6 +82,7 @@ func TestDefaultsAndNoCredentials(t *testing.T) {
 	}
 	if c.Listen != DefaultListen || c.MaxClientConnections != DefaultMaxClientConnections ||
 		time.Duration(c.BackendTimeout) != DefaultBackendTimeout || time.Duration(c.ConnectTimeout) != DefaultConnectTimeout ||
+		c.IndexBuildTimeout != DefaultIndexBuildTimeout || c.IndexBuildDuration() != 3*time.Hour ||
 		time.Duration(c.ShutdownTimeout) != DefaultShutdownTimeout || !*c.VerifyTopology ||
 		c.LogLevel != DefaultLogLevel || c.LogFormat != DefaultLogFormat || len(c.ShardKeys()) != 0 {
 		t.Fatalf("defaults not applied: %+v", c)
@@ -112,6 +114,10 @@ func TestParseErrors(t *testing.T) {
 		`{` + ep + `, "backendTimeout": "x"}`: "invalid duration",
 		pool + `"clusterEndpoints": []}`:      "at least one cluster",
 		`{` + ep + `, "maxClientConnections": -1}`:                                                                                                "maxClientConnections must be positive",
+		`{` + ep + `, "indexBuildTimeout": -1}`:                                                                                                   "indexBuildTimeout must be a number of seconds from 1 to 2147483",
+		`{` + ep + `, "indexBuildTimeout": 2147484}`:                                                                                              "indexBuildTimeout must be a number of seconds from 1 to 2147483",
+		`{` + ep + `, "indexBuildTimeout": "3h"}`:                                                                                                 "cannot unmarshal string",
+		`{` + ep + `, "indexBuildTimeout": 1.5}`:                                                                                                  "cannot unmarshal number 1.5",
 		`{` + ep + `, "backendTimeout": "-1s"}`:                                                                                                   "backendTimeout must be positive",
 		`{` + ep + `, "logLevel": "loud"}`:                                                                                                        "logLevel must be one of",
 		`{` + ep + `, "logFormat": "xml"}`:                                                                                                        "logFormat must be text or json",
