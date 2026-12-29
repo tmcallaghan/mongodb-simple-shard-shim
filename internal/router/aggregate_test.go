@@ -111,10 +111,14 @@ func TestAggregateUnsharded(t *testing.T) {
 	} {
 		before := len(h.shards[0].calls())
 		r := h.do(agg("plain", stages, bson.E{Key: "collation", Value: bson.D{{Key: "locale", Value: "en"}}}))
-		if !bsonutil.IsOK(r) || len(h.shards[0].calls()) != before+1 {
+		want := before + 1
+		if indexStatsFirst(bsonutil.Values(mustArray(stages))) {
+			want++ // the view check's listCollections; see TestIndexStatsViews
+		}
+		if !bsonutil.IsOK(r) || len(h.shards[0].calls()) != want {
 			t.Fatalf("%v: %v", stages, r)
 		}
-		if c := h.shards[0].calls()[before]; c.ns != testDB+".plain" || c.rp.Mode() != readpref.PrimaryMode {
+		if c := h.shards[0].calls()[want-1]; c.ns != testDB+".plain" || c.rp.Mode() != readpref.PrimaryMode {
 			t.Errorf("call %+v", c)
 		}
 	}
@@ -211,8 +215,8 @@ func TestAggregateErrors(t *testing.T) {
 		// Stages that describe one cluster's part of a sharded collection.
 		{"$collStats sharded", agg("users", bson.A{k, stage("$collStats", bson.D{})}), mongoerr.CodeNotImplemented,
 			"the $collStats stage (pipeline[1]) in aggregations on sharded collections", 0},
-		{"$indexStats sharded", agg("users", bson.A{stage("$indexStats", bson.D{})}), mongoerr.CodeNotImplemented,
-			"the $indexStats stage (pipeline[0])", 0},
+		{"$indexStats sharded, not first", agg("users", bson.A{k, stage("$indexStats", bson.D{})}), mongoerr.CodeNotImplemented,
+			"the $indexStats stage (pipeline[1]) in aggregations on sharded collections, except as the only stage", 0},
 		{"$planCacheStats in $facet", agg("events", bson.A{match(bson.D{{Key: "_id", Value: 1}}), stage("$facet",
 			bson.D{{Key: "x", Value: bson.A{stage("$planCacheStats", bson.D{})}}})}), mongoerr.CodeNotImplemented,
 			"the $planCacheStats stage (pipeline[1].$facet.x[0])", 0},

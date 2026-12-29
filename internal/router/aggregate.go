@@ -42,12 +42,15 @@ var rejectedStages = map[string]rejection{
 // sharded collection, their output would cover a fraction of the collection.
 // The server only accepts them as the first stage, where a pipeline on a
 // sharded collection must have its $match, but they are rejected explicitly
-// in case a MongoDB-compatible server is more lenient. $collStats, which
-// also describes one cluster, runs on every cluster when it is the only
-// stage (see collStatsStage), and is rejected elsewhere.
+// in case a MongoDB-compatible server is more lenient. $collStats and
+// $indexStats, which also describe one cluster, run on every cluster when
+// they are the only stage (see collStatsStage and indexStatsStage), and are
+// rejected elsewhere; onlyStages describes what the shim returns for them.
 var clusterLocalStages = map[string]bool{
-	"$indexStats": true, "$planCacheStats": true, "$listCatalog": true, "$listSearchIndexes": true,
+	"$planCacheStats": true, "$listCatalog": true, "$listSearchIndexes": true,
 }
+
+var onlyStages = map[string]string{"$collStats": "into one document", "$indexStats": "into one document per index"}
 
 // aggregate routes an aggregation. On a sharded collection the pipeline must
 // start with a $match that is an exact equality on the shard key; the whole
@@ -64,7 +67,7 @@ func (r *Router) aggregate(ctx context.Context, db string, cmd bsoncore.Document
 					"and similar stages), because they do not read a collection that the shim could route to a cluster")
 		}
 	}
-	_, ns, err := collection(cmd, db)
+	coll, ns, err := collection(cmd, db)
 	if err != nil {
 		return nil, err
 	}
@@ -94,8 +97,16 @@ func (r *Router) aggregate(ctx context.Context, db string, cmd bsoncore.Document
 	if sharded && collStatsFirst(pipeline) {
 		return r.collStatsStage(ctx, db, ns, cmd, pipeline, rp)
 	}
+	if sharded && indexStatsFirst(pipeline) {
+		return r.indexStatsStage(ctx, db, ns, cmd, pipeline, rp)
+	}
 	if err := checkStages(pipeline, "pipeline", sharded); err != nil {
 		return nil, err
+	}
+	if !sharded && indexStatsFirst(pipeline) {
+		if reply, err := r.checkIndexStatsView(ctx, db, coll, rp); reply != nil || err != nil {
+			return reply, err
+		}
 	}
 	shard := 0
 	if sharded {
@@ -133,10 +144,10 @@ func checkStages(stages []bsoncore.Value, path string, sharded bool) *mongoerr.E
 				return mongoerr.Unsupported(mongoerr.CodeNotImplemented, rej.issue,
 					"the %s stage (%s) in aggregations: %s", name, at, rej.reason)
 			}
-			if sharded && name == "$collStats" {
+			if into, only := onlyStages[name]; sharded && only {
 				return mongoerr.Unsupported(mongoerr.CodeNotImplemented, 0,
-					"the $collStats stage (%s) in aggregations on sharded collections, except as the only stage of "+
-						"the pipeline: the shim combines the clusters' statistics into one document", at)
+					"the %s stage (%s) in aggregations on sharded collections, except as the only stage of "+
+						"the pipeline: the shim combines the clusters' statistics %s", name, at, into)
 			}
 			if sharded && clusterLocalStages[name] {
 				return mongoerr.Unsupported(mongoerr.CodeNotImplemented, 0,

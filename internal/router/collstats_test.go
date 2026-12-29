@@ -977,7 +977,7 @@ func TestCollStatsStagePosition(t *testing.T) {
 		{bson.A{k, cs}, "the $collStats stage (pipeline[1]) in aggregations on sharded collections, except as the only stage"},
 		{bson.A{bson.D{{Key: "$collStats", Value: bson.D{}}, {Key: "$limit", Value: 1}}}, "the $collStats stage (pipeline[0])"},
 		{bson.A{k, stage("$facet", bson.D{{Key: "a", Value: bson.A{cs}}})}, "the $collStats stage (pipeline[1].$facet.a[0])"},
-		{bson.A{k, stage("$indexStats", bson.D{})}, "the $indexStats stage (pipeline[1]) in aggregations on sharded collections: it describes"},
+		{bson.A{k, stage("$planCacheStats", bson.D{})}, "the $planCacheStats stage (pipeline[1]) in aggregations on sharded collections: it describes"},
 	} {
 		r := h.do(agg("users", c.pipeline))
 		if errCode(r) != mongoerr.CodeNotImplemented || !strings.Contains(errMsg(r), c.msg) {
