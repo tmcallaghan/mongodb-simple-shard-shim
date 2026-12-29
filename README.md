@@ -14,8 +14,9 @@ databases such as Amazon DocumentDB. Client applications connect to it
 exactly as they would connect to `mongos`. It routes `find`, `aggregate`,
 `insert`, `update` and `delete` operations to one of several **independent
 replica sets** ("clusters"), selecting the cluster by **hashing a single
-shard-key field**, and combines `dbStats`, `collStats`, `$collStats`,
-`listIndexes` and `$indexStats` over all of them.
+shard-key field**, combines `dbStats`, `collStats`, `$collStats`,
+`listIndexes` and `$indexStats` over all of them, and creates and drops
+indexes on all of them.
 
 ```
                          ┌───────────────┐   cluster 1 (replica set) ← also holds every unsharded collection
@@ -28,8 +29,9 @@ shard-key field**, and combines `dbStats`, `collStats`, `$collStats`,
 The design goal is **simple and predictable**. The topology is fixed. A
 sharded collection has exactly one shard-key field. Every operation is routed
 to one cluster or, for batched writes, split across clusters; `dbStats`,
-and `collStats`, `$collStats`, `listIndexes` and `$indexStats` on sharded
-collections, are sent to every cluster and combined. Anything the
+and `collStats`, `$collStats`, `listIndexes`, `$indexStats`, `createIndexes`
+and `dropIndexes` on sharded collections, are sent to every cluster and
+combined. Anything the
 shim cannot execute exactly is **rejected with a descriptive error** rather
 than approximated. Each error names the limitation and links to the issue
 that tracks it.
@@ -105,7 +107,8 @@ The configuration is a JSON file (`-config`, default `shardshim.json`). See
 | `sharded-collections` | no | `[]` | List of `{ "collectionNamespace": "<db>.<collection>", "shardKey": "<field>" }`. `shardKey` is a single top-level field name (no dots, not starting with `$`). Namespaces that are not listed are unsharded and live on cluster 1. |
 | `listen` | no | `127.0.0.1:27017` | Address clients connect to. |
 | `maxClientConnections` | no | `10000` | Maximum concurrent client connections to the shim. Further connections are closed immediately. |
-| `backendTimeout` | no | `"60s"` | Upper bound for the backend work of a single client command, across all clusters. |
+| `backendTimeout` | no | `"60s"` | Upper bound for the backend work of a single client command, across all clusters. Doesn't apply to `createIndexes` (see `indexBuildTimeout`). |
+| `indexBuildTimeout` | no | `10800` | Upper bound, **in seconds** (a number, not a duration string; 3 hours by default, at most 2147483), for the backend work of a single `createIndexes` command, across all clusters. A `maxTimeMS` in the command replaces it (see [Timeouts](#timeouts)). |
 | `connectTimeout` | no | `"30s"` | Upper bound for connecting to all clusters (and verifying the topology) at startup. |
 | `shutdownTimeout` | no | `"30s"` | How long in-flight requests may run after a shutdown signal. |
 | `verifyTopology` | no | `true` | Check and create the per-cluster topology markers at startup. |
@@ -151,7 +154,7 @@ at startup.
 | Shard-key equality plus other predicates | ❌ in `find` [#4](../../issues/4), in a leading `$match` [#5](../../issues/5) | n/a |
 | `$lookup`, `$graphLookup`, `$unionWith`, `$out`, `$merge`, change streams | ❌ They read or write other collections, which may be sharded or on another cluster. | ❌ |
 | `getMore`, `killCursors` | ❌ [#2](../../issues/2) | ❌ |
-| `createIndexes`, `dropIndexes` | ❌ [#8](../../issues/8). Create indexes directly on the clusters; `listIndexes` shows the indexes that differ between them. | ❌ |
+| `createIndexes`, `dropIndexes` (and so the drivers' `createIndex()` / `Indexes().CreateOne()`, `dropIndex()` / `Indexes().DropOne()` and the like) | ✅ Sent to every cluster; succeeds only if it succeeds on every cluster. Unique indexes must include the shard key, and index collations are rejected. See [Creating and dropping indexes](#creating-and-dropping-indexes-createindexes-and-dropindexes). | ✅ Cluster 1's reply. |
 | Transactions, sessions, retryable writes | ❌ A transaction spanning clusters would need two-phase commit. | ❌ |
 | Client authentication | ❌ [#1](../../issues/1) | ❌ |
 | Anything else (`count`, `distinct`, `findAndModify`, `drop`, `listCollections`, …) | ❌ `CommandNotFound` | ❌ |
@@ -224,8 +227,9 @@ offending connection.
 
 ### Duplicated fields
 
-A `find`, `aggregate`, `insert`, `update`, `delete`, `dbStats` or `collStats`
-command that contains a top-level field twice, such as a second `filter` or
+A `find`, `aggregate`, `insert`, `update`, `delete`, `dbStats`, `collStats`,
+`listIndexes`, `createIndexes` or `dropIndexes` command that contains a
+top-level field twice, such as a second `filter` or
 `updates`, is rejected, and so is an update or delete statement with a field
 twice, such as a second `q`. MongoDB rejects these too, and the shim returns
 MongoDB's exact error (`IDLDuplicateField`, 40413). Amazon DocumentDB accepts
@@ -238,7 +242,13 @@ field exactly once. MongoDB stores both fields and matches the first value,
 but DocumentDB keeps only the last, so the document would land on the wrong
 cluster. Duplicated fields other than the shard key are left to the server,
 except in a `$collStats` stage on a sharded collection, whose options the
-shim reads (see [Collection statistics](#collection-statistics-collstats-and-collstats)).
+shim reads (see [Collection statistics](#collection-statistics-collstats-and-collstats)),
+and in an index specification of `createIndexes` on a sharded collection
+(see [Creating and dropping indexes](#creating-and-dropping-indexes-createindexes-and-dropindexes)).
+Unlike the other commands, MongoDB accepts a duplicated top-level field in
+`createIndexes` and `dropIndexes`, and in an index specification, and uses
+the last copy; the shim rejects them anyway, with the same error, because it
+reads the first copy (the indexes, `maxTimeMS`, `index`).
 
 ### Sessions, transactions and retryable writes
 
@@ -581,8 +591,9 @@ in a database that holds sharded collections; in other databases no view
 can be defined on a sharded collection.
 
 On a **sharded** collection, both run on **every cluster in parallel**.
-Indexes are created directly on every cluster ([#8](../../issues/8)), so
-the clusters can disagree, and the reply shows where:
+The clusters can disagree, because indexes may have been created directly on
+some clusters, or a `createIndexes` or `dropIndexes` may have failed on some
+of them, and the reply shows where:
 
 - **`listIndexes`** replies with
   `{cursor: {id: 0, ns, firstBatch: [...]}, shards: {<cluster>: [...]}, inconsistentIndexes: [...], ok}`.
@@ -679,12 +690,85 @@ rejected before anything is sent, and so is, on sharded collections,
 (`CommandNotFound`).
 
 **Restoring the indexes.** The rolled-up specifications are the clusters'
-own, and can be passed to `createIndexes` on each cluster (the shim
-doesn't support `createIndexes`, [#8](../../issues/8)). Two DocumentDB
+own, and can be passed to `createIndexes`, through the shim or on each
+cluster. Two DocumentDB
 limitations apply to any specification it returns, with or without the
 shim: its `createIndexes` rejects the `v` field (mongorestore drops `v`
 unless `--keepIndexVersion` is given), and it can't create a text index
 from the key it reports for one (`{_fts: "text", _ftsx: 1}`).
+
+### Creating and dropping indexes (createIndexes and dropIndexes)
+
+The drivers' and the shell's index helpers (`createIndex()`,
+`createIndexes()`, `Indexes().CreateOne()` / `CreateMany()`, `dropIndex()`,
+`dropIndexes()`, `Indexes().DropOne()` / `DropWithKey()` / `DropAll()`, …)
+all send the `createIndexes` and `dropIndexes` commands, so they all work
+through the shim.
+
+On an **unsharded** collection, both commands run on cluster 1 and its
+reply is relayed unchanged.
+
+On a **sharded** collection, both run on **every cluster in parallel**, and
+succeed only if they succeed on every cluster. Create an index on the shard
+key of each sharded collection, because every query uses it. If the
+collection doesn't exist on a cluster yet, `createIndexes` creates it there,
+as on one server, so creating the indexes up front gives every cluster the
+same indexes. The reply is mongos's: `{raw: {<cluster>: <its reply>}, ok: 1}`,
+with the first cluster's `writeConcernError`, if any, its message prefixed
+with the cluster name.
+
+Before anything is sent, the shim rejects index specifications that it
+couldn't create correctly on every cluster:
+
+- **A unique index whose key doesn't include the shard key**
+  (`CannotCreateIndex`, 67). Each cluster can only enforce uniqueness among
+  its own documents. If the key includes the shard-key field, anywhere in
+  the key, documents with equal values of the key's fields have the same
+  shard key, so they are on the same cluster and uniqueness holds across
+  clusters. (mongos requires the shard key as a *prefix* of the key, because
+  it splits data by ranges; hashing a single field doesn't need that.) Any
+  value of `unique` other than `false`, `0` and `null` counts as unique,
+  because DocumentDB takes, for example, `"yes"` as true.
+- **An index collation** (`NotImplemented`, 238). Queries on sharded
+  collections can't specify a collation (see
+  [How routing works](#how-routing-works)), so they couldn't use the index for
+  strings, and a case-insensitive unique index would treat shard-key values
+  as equal that live on different clusters.
+- **A field given twice in an index specification**
+  (`IDLDuplicateField`, 40413): both servers use the last copy, and the shim
+  checks the first.
+
+Anything else, such as an invalid option, is left to the clusters, which
+reject it alike: when **every cluster fails with the same error code**,
+nothing changed anywhere, and the error is relayed as one server returns it
+(cluster 1's error unchanged, another cluster's prefixed with its name).
+
+**When some clusters fail**, nothing is rolled back. An index build that
+timed out may still be running on its cluster, and a cluster may have had
+the index before, so dropping it again could destroy an index the command
+never created. Instead, the error names every cluster that failed, with its
+error, and carries every cluster's reply under `raw`; its code is the first
+failed cluster's. `listIndexes` shows the difference in
+`inconsistentIndexes`. **Both commands are safe to rerun**, and rerunning
+them is how to finish them:
+
+- `createIndexes` does nothing on a cluster that already has the indexes,
+  and builds them on the others.
+- `dropIndexes` counts a cluster where what it drops doesn't exist
+  (`IndexNotFound` for an index given by name or key pattern, or
+  `NamespaceNotFound` for the collection) as done. When no cluster drops
+  anything, because the index or the collection exists nowhere, the error
+  is the one a single server returns. With an **array of names**
+  (MongoDB only: DocumentDB doesn't support it), `IndexNotFound` means that
+  at least one of them is missing and the cluster dropped none, so the
+  shim checks with `listIndexes` whether the cluster still has any of them:
+  if it does, the cluster counts as failed.
+
+A build that times out keeps running on its cluster, on MongoDB and on
+DocumentDB (closing the connection doesn't stop it). Rerunning
+`createIndexes` waits for it on MongoDB; on DocumentDB, which builds one
+index at a time per collection, the rerun fails on that cluster with code
+40333 until the build finishes.
 
 ### Timeouts
 
@@ -693,6 +777,23 @@ deadlines, is forwarded once and enforced by the cluster. When a write batch
 is split into several chunks for one cluster, each chunk gets the full
 `maxTimeMS`. `backendTimeout` is the shim's own safety net. When it expires,
 the client gets `NetworkTimeout` (89).
+
+`createIndexes` uses `indexBuildTimeout` (3 hours by default) instead of
+`backendTimeout`, because index builds on large collections take long. If
+the command sets a `maxTimeMS` from 1 to 2147483647, the shim's timeout is
+that `maxTimeMS` plus 1 second instead, whether it is shorter or longer than
+`indexBuildTimeout`. The extra second lets a cluster that enforces
+`maxTimeMS` report its own `MaxTimeMSExpired` (50) first: MongoDB enforces it
+and aborts the build, but **DocumentDB ignores `maxTimeMS` in
+`createIndexes`**, so there only the shim's timeout applies, and the build
+goes on (see above). A `maxTimeMS` of 0 means no limit to MongoDB; the shim
+then applies `indexBuildTimeout`. Invalid values are left for the clusters
+to reject. `dropIndexes` uses `backendTimeout`.
+
+Connection string options that bound every operation on a cluster, such as
+`socketTimeoutMS` or `timeoutMS` in a `shardUri`, also bound index builds,
+and so do the client's own socket and operation timeouts, and
+`shutdownTimeout` when the shim stops.
 
 ### Cluster failover
 
@@ -714,15 +815,16 @@ cluster name prepended where several clusters are involved.
 | Code | Name | When |
 |---|---|---|
 | 59 | CommandNotFound | Command not implemented by the shim |
-| 115 | CommandNotSupported | index commands, cursors, transactions, authentication |
-| 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates, rejected aggregation stages, stages after `$collStats` or `$indexStats` on sharded collections, `$indexStats` on a view of a sharded collection, a `cursor.batchSize` of `listIndexes` or `$indexStats` on a sharded collection that the servers treat differently, `listIndexes` by collection UUID, `explain`, database-level aggregations, `dbStats` scales that are fractional decimals or 2<sup>63</sup> or more, `collStats` scales that are fractional decimals or above 2<sup>31</sup>−1, and `$collStats` scales that are decimals or above 2<sup>31</sup>−1 |
+| 115 | CommandNotSupported | cursors, transactions, authentication |
+| 238 | NotImplemented | v1 limits within supported commands: extra predicates, non-equality operators, collation on sharded collections, ordered multi-cluster batches, multi-batch results, pipeline updates, rejected aggregation stages, stages after `$collStats` or `$indexStats` on sharded collections, `$indexStats` on a view of a sharded collection, a `cursor.batchSize` of `listIndexes` or `$indexStats` on a sharded collection that the servers treat differently, `listIndexes` by collection UUID, an index collation on a sharded collection, `explain`, database-level aggregations, `dbStats` scales that are fractional decimals or 2<sup>63</sup> or more, `collStats` scales that are fractional decimals or above 2<sup>31</sup>−1, and `$collStats` scales that are decimals or above 2<sup>31</sup>−1 |
 | 61 | ShardKeyNotFound | A filter without shard-key equality, an aggregation on a sharded collection that doesn't start with a shard-key `$match`, or a document without the shard key |
 | 66 | ImmutableField | An update would change or remove the shard key |
+| 67 | CannotCreateIndex | A unique index on a sharded collection whose key doesn't include the shard key |
 | 2 | BadValue | Unsupported shard-key value type, or a document that contains the shard-key field more than once |
-| 40413 | IDLDuplicateField | A command, an update/delete statement, a `$collStats` specification on a sharded collection, or the `cursor` of `listIndexes` or `$indexStats` on a sharded collection that contains a field twice, with MongoDB's error message |
+| 40413 | IDLDuplicateField | A command, an update/delete statement, a `$collStats` specification on a sharded collection, the `cursor` of `listIndexes` or `$indexStats` on a sharded collection, or an index specification of `createIndexes` on a sharded collection that contains a field twice, with MongoDB's error message |
 | 72 | InvalidOptions | `lsid` / `txnNumber`, empty or oversized batches |
 | 73 | InvalidNamespace | Access to the reserved `shardshim_meta` database, or a database name that differs only in case from one holding sharded collections |
-| 6 / 89 | HostUnreachable / NetworkTimeout | A cluster is unreachable or failing over, or `backendTimeout` expired |
+| 6 / 89 | HostUnreachable / NetworkTimeout | A cluster is unreachable or failing over, or `backendTimeout` (`indexBuildTimeout`, or `maxTimeMS` plus 1 second, for `createIndexes`) expired |
 | 9, 14 | FailedToParse, TypeMismatch | Malformed commands or messages |
 
 ### Topology guard
@@ -749,22 +851,25 @@ different topology, for example in benchmarks.
 
 ### Indexes
 
-Index commands aren't supported in v1 ([#8](../../issues/8)). Create indexes
-**directly on every cluster** for sharded collections, or on cluster 1 for
+Create indexes through the shim (see [Creating and dropping
+indexes](#creating-and-dropping-indexes-createindexes-and-dropindexes)): it
+creates them on every cluster for sharded collections, and on cluster 1 for
 unsharded ones. In particular, create an index on the shard key of each
 sharded collection, because every query uses it. Unique indexes are only
-enforced *per cluster*. `_id` is therefore unique across clusters only when
-`_id` is the shard key, and the same is true of any other unique index that
-doesn't have the shard key as its prefix.
+enforced *per cluster*, which is why the shim only creates unique indexes
+that include the shard key. The `_id` index is the exception: every cluster
+has its own, so `_id` is unique across clusters only when `_id` is the
+shard key.
 
-`listIndexes` through the shim shows the indexes of a sharded collection on
-every cluster, and lists in `inconsistentIndexes` those that are missing on
-a cluster or differ between clusters (see [Index lists and
+Indexes created directly on the clusters, bypassing the shim, must be
+created on every cluster; the shim can't check them. `listIndexes` through
+the shim shows the indexes of a sharded collection on every cluster, and
+lists in `inconsistentIndexes` those that are missing on a cluster or differ
+between clusters (see [Index lists and
 statistics](#index-lists-and-statistics-listindexes-and-indexstats)).
-Creating an index on a cluster also creates the collection there, so
-create the indexes on every cluster up front: a cluster on which the
-collection doesn't exist yet has none of them, and the collection it
-creates on the first insert has only `_id_`.
+Creating an index also creates the collection, so create the indexes up
+front: a cluster on which the collection doesn't exist yet has none of
+them, and the collection it creates on the first insert has only `_id_`.
 
 ## Using Amazon DocumentDB as the clusters
 
@@ -841,7 +946,12 @@ The suite has **100% statement coverage** of every package, measured with
   none, views and unsharded collections; the tests also check the drivers'
   `Indexes().List()`, that a cursor the shim can't return is killed on the
   cluster, and that the rolled-up specifications re-create the same indexes
-  with `createIndexes`.
+  with `createIndexes`. Indexes created and dropped with the drivers'
+  helpers are checked on every cluster directly, including a unique index
+  that includes the shard key (and is enforced), commands that fail on one
+  cluster only and are then rerun to completion, a collection that exists on
+  one cluster only, and the rejected specifications, which must leave every
+  cluster unchanged.
 - **Differential tests** (`test/differential`) run every supported operation
   both through the shim and against a single unsharded MongoDB, and compare
   the results (see below).
@@ -955,6 +1065,18 @@ The suites cover every command the shim handles:
   per-cluster documents (`statscheck`), with batch sizes, missing and
   unsharded collections, views of unsharded collections and relayed
   errors;
+- `createIndexes` and `dropIndexes`: on sharded collections (sharded on a
+  field and on `_id`) and unsharded ones, after every step every cluster
+  that holds the collection must have exactly the reference's index
+  specifications (cluster 1 only, for unsharded collections), and for
+  sharded collections every cluster's reply under `raw` must equal the
+  reference's reply (without `commitQuorum`, which only replica sets
+  report, when the reference is a standalone), with every index kind,
+  unique indexes that include the shard key, rerunning a creation, options
+  (`comment`, `maxTimeMS`, `writeConcern`), drops by name, key pattern,
+  array and `"*"`, a collection that exists nowhere, the drivers' helpers,
+  and the errors that every cluster reports alike (name and option
+  conflicts, invalid specifications, missing indexes, the `_id` index);
 - the driver's CRUD, `Aggregate`, `CountDocuments` and `BulkWrite` APIs.
 
 Harness self-tests create divergences behind the harness's back and check
@@ -1054,6 +1176,16 @@ aren't compared:
   [Indexes](#indexes)), so test data uses distinct `_id`s;
 - documents that contain the shard-key field twice, which MongoDB stores and
   the shim rejects on sharded collections (see [Duplicated fields](#duplicated-fields));
+- the replies of `createIndexes` and `dropIndexes` on sharded collections,
+  which hold every cluster's reply under `raw` (each is compared with the
+  reference's instead, see above);
+- `createIndexes` and `dropIndexes` with a top-level field twice, and
+  `createIndexes` with a field twice in an index specification, which
+  MongoDB runs with the last copy and the shim rejects (see
+  [Duplicated fields](#duplicated-fields)), and unique indexes without the
+  shard key and index collations on sharded collections, which the shim
+  rejects (see [Creating and dropping
+  indexes](#creating-and-dropping-indexes-createindexes-and-dropindexes));
 - everything the shim rejects on purpose (see
   [What is supported](#what-is-supported)), which `test/e2e` covers;
 - behaviour that depends on the reference being a standalone server, such as
@@ -1311,7 +1443,6 @@ These are tracked as GitHub issues:
 - [#5](../../issues/5) Aggregations with shard-key equality plus additional `$and` predicates
 - [#6](../../issues/6) Ordered batch inserts spanning clusters
 - [#7](../../issues/7) Ordered batch updates, upserts and deletes spanning clusters
-- [#8](../../issues/8) Creating and dropping indexes through the shim
 
 ## License
 

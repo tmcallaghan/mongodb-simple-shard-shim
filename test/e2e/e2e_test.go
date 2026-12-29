@@ -514,11 +514,7 @@ func TestUnshardedCollectionsLiveOnClusterOne(t *testing.T) {
 func TestUnsupportedOperations(t *testing.T) {
 	e := newEnv(t)
 	users := e.coll(usersColl)
-	_, err := users.Indexes().CreateOne(bg, mongo.IndexModel{Keys: bson.D{{Key: "a", Value: 1}}})
-	requireCode(t, err, mongoerr.CodeCommandNotSupported, "indexes (createIndexes)", issue(mongoerr.IssueIndexes))
-	err = users.Indexes().DropOne(bg, "a_1")
-	requireCode(t, err, mongoerr.CodeCommandNotSupported, "indexes (dropIndexes)", issue(mongoerr.IssueIndexes))
-	err = users.FindOneAndUpdate(bg, bson.D{{Key: "userId", Value: 1}}, bson.D{{Key: "$set", Value: bson.D{{Key: "a", Value: 1}}}}).Err()
+	err := users.FindOneAndUpdate(bg, bson.D{{Key: "userId", Value: 1}}, bson.D{{Key: "$set", Value: bson.D{{Key: "a", Value: 1}}}}).Err()
 	requireCode(t, err, mongoerr.CodeCommandNotFound, "findAndModify")
 	_, err = users.Distinct(bg, "a", bson.D{{Key: "userId", Value: 1}}).Raw()
 	requireCode(t, err, mongoerr.CodeCommandNotFound, "distinct")

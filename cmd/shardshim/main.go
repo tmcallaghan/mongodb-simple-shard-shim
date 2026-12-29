@@ -111,11 +111,12 @@ func serve(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	hostname, _ := os.Hostname()
 	_, port, _ := net.SplitHostPort(cfg.Listen)
 	rt := router.New(backends, router.Options{
-		ShardKeys: cfg.ShardKeys(),
-		Timeout:   time.Duration(cfg.BackendTimeout),
-		Logger:    log,
-		Version:   version,
-		Host:      hostname + ":" + port,
+		ShardKeys:         cfg.ShardKeys(),
+		Timeout:           time.Duration(cfg.BackendTimeout),
+		IndexBuildTimeout: cfg.IndexBuildDuration(),
+		Logger:            log,
+		Version:           version,
+		Host:              hostname + ":" + port,
 	})
 
 	ln, err := net.Listen("tcp", cfg.Listen)

@@ -17,7 +17,8 @@ import (
 
 func TestNewDefaults(t *testing.T) {
 	r := New(nil, Options{})
-	if r.opts.MaxBatchBytes != MaxBSONObjectSize || r.opts.Now == nil || r.opts.Logger == nil || r.opts.Timeout != time.Minute {
+	if r.opts.MaxBatchBytes != MaxBSONObjectSize || r.opts.Now == nil || r.opts.Logger == nil || r.opts.Timeout != time.Minute ||
+		r.opts.IndexBuildTimeout != 3*time.Hour {
 		t.Fatalf("defaults not applied: %+v", r.opts)
 	}
 }
@@ -153,8 +154,6 @@ func TestRejectedCommands(t *testing.T) {
 		issue int
 		msg   string
 	}{
-		"createIndexes": {mongoerr.CodeCommandNotSupported, mongoerr.IssueIndexes, "indexes (createIndexes)"},
-		"dropIndexes":   {mongoerr.CodeCommandNotSupported, mongoerr.IssueIndexes, "indexes (dropIndexes)"},
 		"getMore":       {mongoerr.CodeCommandNotSupported, mongoerr.IssueCursors, "cursors (getMore)"},
 		"killCursors":   {mongoerr.CodeCommandNotSupported, mongoerr.IssueCursors, "cursors (killCursors)"},
 		"saslStart":     {mongoerr.CodeCommandNotSupported, mongoerr.IssueAuth, "authentication"},
@@ -179,7 +178,7 @@ func TestRejectedCommands(t *testing.T) {
 func TestReservedAndCaseVariantDatabases(t *testing.T) {
 	h := newHarness(t)
 	for _, db := range []string{ReservedDatabase, "ShardShim_Meta"} {
-		for _, name := range []string{"find", "aggregate", "insert", "update", "delete"} {
+		for _, name := range []string{"find", "aggregate", "insert", "update", "delete", "createIndexes", "dropIndexes"} {
 			cmd := mustDoc(bson.D{{Key: name, Value: "topology"}, {Key: "$db", Value: db}})
 			r := h.r.Handle(context.Background(), Request{Command: cmd})
 			if errCode(r) != mongoerr.CodeInvalidNamespace || !strings.Contains(errMsg(r), "reserved") {

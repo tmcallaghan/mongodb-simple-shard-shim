@@ -22,6 +22,7 @@
   "listen": "127.0.0.1:27017",
   "maxClientConnections": 10000,
   "backendTimeout": "60s",
+  "indexBuildTimeout": 10800,
   "connectTimeout": "30s",
   "shutdownTimeout": "30s",
   "verifyTopology": true,

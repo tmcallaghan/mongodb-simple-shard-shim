@@ -24,7 +24,6 @@ const (
 	IssueAggregateAnd       = 5
 	IssueOrderedInserts     = 6
 	IssueOrderedUpdates     = 7
-	IssueIndexes            = 8
 	issueReferenceTemplate  = " (see " + IssueURL + "%d)"
 	shimName                = "shardshim"
 	unsupportedByShimPrefix = shimName + " v1 does not support "
@@ -40,6 +39,7 @@ const (
 	CodeCommandNotFound     int32 = 59
 	CodeShardKeyNotFound    int32 = 61
 	CodeImmutableField      int32 = 66
+	CodeCannotCreateIndex   int32 = 67
 	CodeInvalidOptions      int32 = 72
 	CodeInvalidNamespace    int32 = 73
 	CodeNetworkTimeout      int32 = 89
@@ -57,6 +57,7 @@ var codeNames = map[int32]string{
 	CodeCommandNotFound:     "CommandNotFound",
 	CodeShardKeyNotFound:    "ShardKeyNotFound",
 	CodeImmutableField:      "ImmutableField",
+	CodeCannotCreateIndex:   "CannotCreateIndex",
 	CodeInvalidOptions:      "InvalidOptions",
 	CodeInvalidNamespace:    "InvalidNamespace",
 	CodeNetworkTimeout:      "NetworkTimeout",
